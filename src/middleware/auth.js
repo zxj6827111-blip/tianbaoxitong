@@ -76,6 +76,15 @@ const normalizeManagedUnitIds = (user) => {
   return result;
 };
 
+// Deliberately separate from department_id (which can cover every unit).
+// Reloaded by requireAuth on each request, including version downloads.
+const getBudgetDepartmentId = (user) => {
+  if (!user?.budget_department_id || !user.roles?.includes('reporter')
+    || user.roles.length !== 1 || user.can_create_budget !== true || user.can_create_final !== false
+    || user.department_id || user.unit_id || normalizeManagedUnitIds(user).length) return null;
+  return String(user.budget_department_id);
+};
+
 const scopeAllowsUnit = (scopeFilter, unitId) => {
   if (!scopeFilter || !unitId) return false;
   const normalizedUnitId = String(unitId);
@@ -164,10 +173,14 @@ const requireScope = (options = {}) => (req, res, next) => {
     }));
   }
 
-  const scopeFilter = buildScopeFilter(user);
+  // Only explicitly opted-in budget handlers accept this isolated scope.
+  const budgetDepartmentId = options.allowBudgetDepartment && getBudgetDepartmentId(user);
+  const scopeFilter = budgetDepartmentId
+    ? { budget_department_id: budgetDepartmentId, unit_id: null, unit_ids: [], department_id: null }
+    : buildScopeFilter(user);
   const scopeMeta = {
     isAdminLike: isAdminLike(user),
-    canWrite: canWriteWithScope(user, scopeFilter),
+    canWrite: Boolean(budgetDepartmentId) || canWriteWithScope(user, scopeFilter),
     roles: Array.from(new Set(user.roles || [])),
     can_create_budget: user?.can_create_budget !== false,
     can_create_final: user?.can_create_final !== false,
@@ -194,7 +207,10 @@ const requireScope = (options = {}) => (req, res, next) => {
     }));
   }
 
-  if (enforceWriteGuard && !READ_ONLY_METHODS.has(requestMethod) && !canCreateRequestedReportType(user, req)) {
+  const canCreate = options.allowBudgetDepartment
+    ? scopeMeta.isAdminLike || (scopeMeta.can_create_budget && inferRequestedReportType(req) === 'BUDGET')
+    : canCreateRequestedReportType(user, req);
+  if (enforceWriteGuard && !READ_ONLY_METHODS.has(requestMethod) && !canCreate) {
     return next(new AppError({
       statusCode: 403,
       code: 'REPORT_TYPE_FORBIDDEN',
@@ -209,6 +225,8 @@ module.exports = {
   requireAuth,
   requireRole,
   requireScope,
+  requireBudgetScope: requireScope({ allowBudgetDepartment: true }),
+  getBudgetDepartmentId,
   isAdminLike,
   scopeAllowsUnit
 };

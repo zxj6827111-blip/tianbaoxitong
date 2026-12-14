@@ -439,7 +439,7 @@ router.post('/process', requireAuth, requireRole(['admin', 'maintainer']), async
         const insertResult = await client.query(
           `INSERT INTO upload_job (unit_id, year, caliber, file_name, file_hash, status, uploaded_by)
            VALUES ($1, $2, 'pdf', $3, $4, 'PDF_UPLOADED', $5)
-           ON CONFLICT (unit_id, year, file_hash)
+           ON CONFLICT (unit_id, year, file_hash) WHERE source_identity IS NULL
            DO UPDATE
              SET file_name = EXCLUDED.file_name,
                  uploaded_by = EXCLUDED.uploaded_by,

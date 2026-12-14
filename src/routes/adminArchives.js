@@ -17,7 +17,7 @@ const { extractHistoryFactsFromTableData } = require('../services/historyFactAut
 const { runArchivePreviewValidation, getEffectiveFieldValue } = require('../services/archiveValidationService');
 const { getRequiredHistoryActualKeys } = require('../services/historyActualsConfig');
 const { runSelectiveOcrForTables } = require('../services/archiveSelectiveOcrService');
-const { sanitizeArchiveTextByCategory } = require('../services/manualTextSanitizer');
+const { sanitizeArchiveTextByCategory, sanitizeManualTextByKey } = require('../services/manualTextSanitizer');
 
 const router = express.Router();
 
@@ -993,6 +993,17 @@ const ARCHIVE_SCOPE = {
   DEPARTMENT: 'department'
 };
 
+const ARCHIVE_DRAFT_TEXT_CATEGORY_KEYS = Object.freeze({
+  FUNCTION: ['main_functions'],
+  STRUCTURE: ['organizational_structure'],
+  TERMINOLOGY: ['glossary'],
+  EXPLANATION: ['budget_explanation'],
+  EXPLANATION_OVERVIEW: ['budget_overview'],
+  EXPLANATION_CHANGE_REASON: ['budget_change_reason', 'change_reason'],
+  EXPLANATION_FISCAL_DETAIL: ['fiscal_detail'],
+  OTHER_THREE_PUBLIC: ['three_public_explanation']
+});
+
 const parseArchiveScope = (value) => (
   String(value || '').toLowerCase() === ARCHIVE_SCOPE.DEPARTMENT
     ? ARCHIVE_SCOPE.DEPARTMENT
@@ -1100,6 +1111,68 @@ const resolveTargetUnitId = async ({ client, report, inputUnitId }) => {
     departmentId: report.department_id,
     inputUnitId: inputUnitId || null
   });
+};
+
+const normalizeDraftStage = (value) => (
+  String(value || '').toUpperCase() === 'FINAL'
+    ? 'FINAL'
+    : 'BUDGET'
+);
+
+const buildArchiveDraftUploadHash = ({ reportId, targetUnitId }) => (
+  crypto
+    .createHash('sha256')
+    .update(`archive:${reportId}:${targetUnitId || ''}`)
+    .digest('hex')
+);
+
+const seedDraftManualInputsFromArchiveText = async ({ client, draftId, reportId, userId }) => {
+  const categories = Object.keys(ARCHIVE_DRAFT_TEXT_CATEGORY_KEYS);
+  if (categories.length === 0) return 0;
+
+  const textResult = await client.query(
+    `SELECT category, content_text
+     FROM org_dept_text_content
+     WHERE source_report_id = $1
+       AND category = ANY($2::text[])`,
+    [reportId, categories]
+  );
+
+  let seededCount = 0;
+
+  for (const row of textResult.rows) {
+    const keys = ARCHIVE_DRAFT_TEXT_CATEGORY_KEYS[String(row.category || '').toUpperCase()] || [];
+    for (const key of keys) {
+      const sanitizedText = sanitizeManualTextByKey(key, row.content_text);
+      if (!sanitizedText) continue;
+
+      await client.query(
+        `INSERT INTO manual_inputs (draft_id, key, value_text, evidence, updated_by)
+         VALUES ($1, $2, $3, $4::jsonb, $5)
+         ON CONFLICT (draft_id, key)
+         DO UPDATE SET
+           value_text = EXCLUDED.value_text,
+           evidence = EXCLUDED.evidence,
+           updated_by = EXCLUDED.updated_by,
+           updated_at = now()`,
+        [
+          draftId,
+          key,
+          sanitizedText,
+          JSON.stringify({
+            source: 'archive_pdf',
+            report_id: reportId,
+            category: row.category
+          }),
+          userId
+        ]
+      );
+
+      seededCount += 1;
+    }
+  }
+
+  return seededCount;
 };
 
 const loadApprovedAliasMappings = async (client) => {
@@ -2350,6 +2423,186 @@ const deleteReportHandler = async (req, res, next) => {
 router.delete('/reports/:reportId', requireAuth, requireRole(['admin', 'maintainer']), deleteReportHandler);
 router.delete('/report/:reportId', requireAuth, requireRole(['admin', 'maintainer']), deleteReportHandler);
 router.delete('/preview/reports/:reportId', requireAuth, requireRole(['admin', 'maintainer']), deleteReportHandler);
+
+router.post('/reports/:reportId/create-draft', requireAuth, requireRole(['admin', 'maintainer']), async (req, res, next) => {
+  const client = await db.getClient();
+  let transactionStarted = false;
+  try {
+    const reportId = String(req.params.reportId || '').trim();
+    const requestUnitId = req.body?.unit_id ? String(req.body.unit_id).trim() : null;
+    const targetUnitIdInput = req.body?.target_unit_id ? String(req.body.target_unit_id).trim() : null;
+
+    if (!reportId) {
+      throw new AppError({
+        statusCode: 400,
+        code: 'VALIDATION_ERROR',
+        message: 'reportId is required'
+      });
+    }
+
+    if (requestUnitId && targetUnitIdInput && requestUnitId !== targetUnitIdInput) {
+      throw new AppError({
+        statusCode: 400,
+        code: 'VALIDATION_ERROR',
+        message: 'unit_id and target_unit_id do not match'
+      });
+    }
+
+    const reportResult = await client.query(
+      `SELECT id, department_id, unit_id, year, report_type, file_name, file_hash
+       FROM org_dept_annual_report
+       WHERE id = $1`,
+      [reportId]
+    );
+
+    if (reportResult.rowCount === 0) {
+      throw new AppError({
+        statusCode: 404,
+        code: 'NOT_FOUND',
+        message: 'Report not found'
+      });
+    }
+
+    const report = reportResult.rows[0];
+    const targetUnitId = await resolveTargetUnitId({
+      client,
+      report,
+      inputUnitId: targetUnitIdInput || requestUnitId || null
+    });
+    const stage = normalizeDraftStage(report.report_type);
+    const caliber = report.unit_id ? ARCHIVE_SCOPE.UNIT : ARCHIVE_SCOPE.DEPARTMENT;
+    const uploadHash = buildArchiveDraftUploadHash({ reportId: report.id, targetUnitId });
+
+    await client.query('BEGIN');
+    transactionStarted = true;
+
+    let uploadRow = null;
+    let uploadCreated = false;
+
+    const existingUploadResult = await client.query(
+      `SELECT id
+       FROM upload_job
+       WHERE file_hash = $1
+       LIMIT 1`,
+      [uploadHash]
+    );
+
+    if (existingUploadResult.rowCount > 0) {
+      const refreshedUploadResult = await client.query(
+        `UPDATE upload_job
+         SET unit_id = $1,
+             year = $2,
+             caliber = $3,
+             file_name = $4,
+             status = 'PARSED',
+             uploaded_by = $5,
+             stage = $6,
+             updated_at = now()
+         WHERE id = $7
+         RETURNING id, status, caliber, stage`,
+        [
+          targetUnitId,
+          report.year,
+          caliber,
+          report.file_name,
+          req.user.id,
+          stage,
+          existingUploadResult.rows[0].id
+        ]
+      );
+      uploadRow = refreshedUploadResult.rows[0];
+    } else {
+      const insertUploadResult = await client.query(
+        `INSERT INTO upload_job (unit_id, year, caliber, file_name, file_hash, status, uploaded_by, stage)
+         VALUES ($1, $2, $3, $4, $5, 'PARSED', $6, $7)
+         RETURNING id, status, caliber, stage`,
+        [
+          targetUnitId,
+          report.year,
+          caliber,
+          report.file_name,
+          uploadHash,
+          req.user.id,
+          stage
+        ]
+      );
+      uploadRow = insertUploadResult.rows[0];
+      uploadCreated = true;
+    }
+
+    const existingDraftResult = await client.query(
+      `SELECT id, status, stage
+       FROM report_draft
+       WHERE upload_id = $1
+       LIMIT 1`,
+      [uploadRow.id]
+    );
+
+    if (existingDraftResult.rowCount > 0) {
+      await client.query('COMMIT');
+      transactionStarted = false;
+      return res.json({
+        draft_id: existingDraftResult.rows[0].id,
+        upload_id: uploadRow.id,
+        report_id: report.id,
+        unit_id: targetUnitId,
+        stage: existingDraftResult.rows[0].stage || stage,
+        caliber: uploadRow.caliber,
+        status: existingDraftResult.rows[0].status,
+        reused: true,
+        created: false,
+        upload_reused: !uploadCreated
+      });
+    }
+
+    const draftResult = await client.query(
+      `INSERT INTO report_draft
+        (unit_id, year, template_version, status, created_by, upload_id, stage)
+       VALUES ($1, $2, $3, 'DRAFT', $4, $5, $6)
+       RETURNING id, status, stage`,
+      [
+        targetUnitId,
+        report.year,
+        'shanghai_v1',
+        req.user.id,
+        uploadRow.id,
+        stage
+      ]
+    );
+
+    const draft = draftResult.rows[0];
+    const seededTextCount = await seedDraftManualInputsFromArchiveText({
+      client,
+      draftId: draft.id,
+      reportId: report.id,
+      userId: req.user.id
+    });
+
+    await client.query('COMMIT');
+    transactionStarted = false;
+
+    return res.status(201).json({
+      draft_id: draft.id,
+      upload_id: uploadRow.id,
+      report_id: report.id,
+      unit_id: targetUnitId,
+      stage: draft.stage,
+      caliber: uploadRow.caliber,
+      status: draft.status,
+      reused: false,
+      created: true,
+      upload_reused: !uploadCreated,
+      seeded_text_count: seededTextCount
+    });
+  } catch (error) {
+    if (transactionStarted) {
+      await client.query('ROLLBACK');
+    }
+    return next(error);
+  } finally {
+    client.release();
+  }
+});
 
 router.delete('/departments/:deptId/years/:year', requireAuth, requireRole(['admin', 'maintainer']), async (req, res, next) => {
   const client = await db.getClient();

@@ -1,5 +1,7 @@
+const { loadBudgetDraft } = require('./budgetWorkflow');
 const db = require('../db');
 const { AppError } = require('../errors');
+const { getBudgetDepartmentId, isAdminLike } = require('../middleware/auth');
 const { getLineItems, resolveReasonThreshold } = require('./lineItemsService');
 
 const DEFAULT_TOLERANCE = 0.01;
@@ -36,17 +38,22 @@ const QUALITY_CHECK_MANUAL_KEYS = [
   'project_performance_goal'
 ];
 
-const isAdminLike = (user) => {
-  const roles = user?.roles || [];
-  return roles.includes('admin') || roles.includes('maintainer');
-};
-
 const ensureDraftAccess = (draft, user) => {
   if (!user) {
     return;
   }
   if (isAdminLike(user)) {
     return;
+  }
+
+  // Do not fall through to legacy creator/parent rules for either side of
+  // a roll-up. The draft and its immutable source must have the same owner.
+  if (user.budget_department_id || draft.budget_department_id || draft.source_budget_department_id) {
+    const grant = getBudgetDepartmentId(user);
+    if (grant && grant === draft.budget_department_id && grant === draft.source_budget_department_id
+      && !draft.unit_id && draft.caliber === 'department' && draft.source_identity
+      && draft.stage === 'BUDGET' && draft.source_stage === 'BUDGET' && draft.year === draft.source_year) return;
+    throw new AppError({ statusCode: 403, code: 'FORBIDDEN', message: '当前账号没有该预算主体权限。' });
   }
 
   const userUnitId = user.unit_id ? String(user.unit_id) : null;
@@ -195,7 +202,7 @@ const buildMissingReasonEvidence = (draftId, itemKey, threshold) => ({
 });
 
 const compareWithinTolerance = (left, right, tolerance = DEFAULT_TOLERANCE) => {
-  if (left === null || right === null) {
+  if (!Number.isFinite(left) || !Number.isFinite(right)) {
     return false;
   }
   return Math.abs(left - right) <= tolerance;
@@ -214,7 +221,7 @@ const rules = [
     rule_id: 'BUDGET.RZ001',
     level: 'FATAL',
     title: '收入总计与支出总计一致',
-    description: '预算汇总收入总计与支出总计差额不超过0.01万元',
+    description: '预算汇总收入总计与支出总计差额不超过0.01元',
     tolerance: DEFAULT_TOLERANCE,
     run: (ctx, config) => {
       const revenue = ctx.factsByKey.get('budget_revenue_total');
@@ -222,7 +229,7 @@ const rules = [
       const left = revenue?.value;
       const right = expenditure?.value;
 
-      if (left === null || right === null) {
+      if (!Number.isFinite(left) || !Number.isFinite(right)) {
         return [createIssue({
           level: config.level,
           rule_id: 'BUDGET.RZ001',
@@ -236,7 +243,7 @@ const rules = [
         return [createIssue({
           level: config.level,
           rule_id: 'BUDGET.RZ001',
-          message: `收入总计与支出总计差额${(left - right).toFixed(3)}万元，超过容差`,
+          message: `收入总计与支出总计差额${(left - right).toFixed(3)}元，超过容差`,
           tolerance: config.tolerance,
           evidence: buildEvidence({ facts: [revenue, expenditure] })
         })];
@@ -249,7 +256,7 @@ const rules = [
     rule_id: 'BUDGET.RZ002',
     level: 'FATAL',
     title: '财政拨款收入与支出一致',
-    description: '财政拨款收支总表拨款收入与拨款支出差额不超过0.01万元',
+    description: '财政拨款收支总表拨款收入与拨款支出差额不超过0.01元',
     tolerance: DEFAULT_TOLERANCE,
     run: (ctx, config) => {
       const revenue = ctx.factsByKey.get('fiscal_grant_revenue_total');
@@ -257,7 +264,7 @@ const rules = [
       const left = revenue?.value;
       const right = expenditure?.value;
 
-      if (left === null || right === null) {
+      if (!Number.isFinite(left) || !Number.isFinite(right)) {
         return [createIssue({
           level: config.level,
           rule_id: 'BUDGET.RZ002',
@@ -271,7 +278,7 @@ const rules = [
         return [createIssue({
           level: config.level,
           rule_id: 'BUDGET.RZ002',
-          message: `财政拨款收入与支出差额${(left - right).toFixed(3)}万元，超过容差`,
+          message: `财政拨款收入与支出差额${(left - right).toFixed(3)}元，超过容差`,
           tolerance: config.tolerance,
           evidence: buildEvidence({ facts: [revenue, expenditure] })
         })];
@@ -310,7 +317,7 @@ const rules = [
         return [createIssue({
           level: config.level,
           rule_id: 'BUDGET.RZ003',
-          message: `收入合计与明细之和差额${(totalValue - sumValue).toFixed(3)}万元，超过容差`,
+          message: `收入合计与明细之和差额${(totalValue - sumValue).toFixed(3)}元，超过容差`,
           tolerance: config.tolerance,
           evidence: buildEvidence({ facts: [total, fiscal, business, operation, other] })
         })];
@@ -475,6 +482,9 @@ const rules = [
 ];
 
 const getDraftOrThrow = async (draftId, user) => {
+  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(draftId)) {
+    throw new AppError({ statusCode: 400, code: 'INVALID_DRAFT_ID', message: '请指定有效的草稿编号。' });
+  }
   const draftResult = await db.query(
     `SELECT d.id,
             d.unit_id,
@@ -484,10 +494,16 @@ const getDraftOrThrow = async (draftId, user) => {
             d.status,
             d.created_at,
             d.updated_at,
-            u.name AS unit_name,
-            u.department_id AS department_id
+            d.budget_department_id, d.template_version, d.stage,
+            j.budget_department_id AS source_budget_department_id, j.stage AS source_stage, j.year AS source_year,
+            COALESCE(b.name, u.name) AS unit_name,
+            COALESCE(b.id, u.department_id) AS department_id,
+            dep.name AS department_name, j.caliber, j.file_hash, j.file_name, j.source_identity
      FROM report_draft d
      LEFT JOIN org_unit u ON u.id = d.unit_id
+     LEFT JOIN org_department b ON b.id = d.budget_department_id
+     LEFT JOIN org_department dep ON dep.id = COALESCE(b.id,u.department_id)
+     LEFT JOIN upload_job j ON j.id = d.upload_id
      WHERE d.id = $1`,
     [draftId]
   );
@@ -551,8 +567,7 @@ const evaluateRules = (ctx, configMap) => {
   return issues;
 };
 
-const runValidation = async (draftId, options = {}) => {
-  const draft = await getDraftOrThrow(draftId, options.user);
+const evaluateLegacyDraft = async (draft, draftId) => {
   const factsResult = await db.query(
     `SELECT key, value_numeric, evidence
      FROM facts_budget
@@ -619,7 +634,14 @@ const runValidation = async (draftId, options = {}) => {
     reasonThreshold
   };
 
-  const issues = evaluateRules(ctx, configMap);
+  return evaluateRules(ctx, configMap);
+};
+
+const runValidation = async (draftId, options = {}) => {
+  const draft = await getDraftOrThrow(draftId, options.user);
+  const issues = draft.source_identity
+    ? (await loadBudgetDraft(draft)).issues
+    : await evaluateLegacyDraft(draft, draftId);
 
   const client = await db.getClient();
   try {

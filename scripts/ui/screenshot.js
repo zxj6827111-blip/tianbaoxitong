@@ -95,7 +95,7 @@ const run = async () => {
   let browser;
   try {
     await waitForServer(`${baseUrl}/admin`);
-    browser = await chromium.launch();
+    browser = await chromium.launch({ executablePath: process.env.CHROME_PATH || undefined });
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
 
     await waitForPageSettled(page, `${baseUrl}/admin`);

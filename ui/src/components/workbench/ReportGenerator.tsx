@@ -19,7 +19,9 @@ export const ReportGenerator: React.FC<ReportGeneratorProps> = ({
 }) => {
   const [isPreviewing, setIsPreviewing] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
-  const [previewReady, setPreviewReady] = useState(false);
+  const [previewId, setPreviewId] = useState('');
+  const previewReady = !!previewId;
+  React.useEffect(() => { setPreviewId(''); }, [draftId, ifMatchUpdatedAt]);
   const [previewInfo, setPreviewInfo] = useState<{ page_count: number; blank_pages: number[] } | null>(null);
   const [previewErrorText, setPreviewErrorText] = useState<string | null>(null);
   const [reportVersionId, setReportVersionId] = useState<number | null>(null);
@@ -35,13 +37,13 @@ export const ReportGenerator: React.FC<ReportGeneratorProps> = ({
       const response = await apiClient.generateReportPreview(draftId, {
         if_match_updated_at: ifMatchUpdatedAt || undefined
       });
-      setPreviewReady(true);
+      setPreviewId(response.preview_id);
       setPreviewInfo(response?.preflight || null);
     } catch (error: any) {
       console.error('Report preview generation failed:', error);
       const backendMessage = error?.response?.data?.message;
       const fallbackMessage = typeof error?.message === 'string' ? error.message : '';
-      setPreviewReady(false);
+      setPreviewId('');
       setPreviewInfo(null);
       setPreviewErrorText(backendMessage || fallbackMessage || '生成预览失败，请重试');
     } finally {
@@ -52,7 +54,7 @@ export const ReportGenerator: React.FC<ReportGeneratorProps> = ({
   const handleGenerate = async () => {
     if (fatalCount > 0) return;
     if (!previewReady) {
-      setErrorText('请先生成并检查预览PDF，再确认发布正式报告。');
+      setErrorText('请先生成并检查预览PDF，再确认生成正式报告。');
       return;
     }
 
@@ -60,6 +62,7 @@ export const ReportGenerator: React.FC<ReportGeneratorProps> = ({
       setIsGenerating(true);
       setErrorText(null);
       const response = await apiClient.generateReport(draftId, {
+        preview_id: previewId, confirm: true,
         if_match_updated_at: ifMatchUpdatedAt || undefined
       });
       setReportVersionId(response.report_version_id);
@@ -72,7 +75,7 @@ export const ReportGenerator: React.FC<ReportGeneratorProps> = ({
       if (code === 'ECONNABORTED' || /timeout/i.test(fallbackMessage)) {
         setErrorText('生成请求超时（前端等待过久）。后端可能仍在继续生成，请稍后刷新本页查看最新状态。');
       } else if (code === 'PREVIEW_REQUIRED') {
-        setErrorText('请先点击“生成预览PDF”，确认格式后再发布正式报告。');
+        setErrorText('请先点击“生成预览PDF”，确认格式后再生成正式报告。');
       } else {
         setErrorText(backendMessage || fallbackMessage || '生成报告失败，请重试');
       }
@@ -95,7 +98,7 @@ export const ReportGenerator: React.FC<ReportGeneratorProps> = ({
           </div>
           <div>
             <h4 className="text-base font-semibold text-slate-900">
-              {fatalCount > 0 ? '无法生成报告' : blockedBySubmit ? '请先提交填报' : waitingPreview ? '请先生成预览' : '可发布正式报告'}
+              {fatalCount > 0 ? '无法生成报告' : blockedBySubmit ? '请先提交填报' : waitingPreview ? '请先生成预览' : '可生成正式报告'}
             </h4>
             <p className="text-sm text-slate-600 mt-1">
               {fatalCount > 0
@@ -103,8 +106,8 @@ export const ReportGenerator: React.FC<ReportGeneratorProps> = ({
                 : blockedBySubmit
                   ? '请先在“总览与提交”中完成提交，再生成正式报告。'
                   : waitingPreview
-                    ? '请先生成并检查预览PDF，确认格式后再发布正式报告。'
-                    : '预览已通过，您可以发布正式报告。'}
+                    ? '请先生成并检查预览PDF，确认格式后再生成正式报告。'
+                    : '预览已通过，您可以生成正式报告。'}
             </p>
           </div>
         </div>
@@ -137,7 +140,7 @@ export const ReportGenerator: React.FC<ReportGeneratorProps> = ({
           <button
             onClick={async () => {
               try {
-                await apiClient.downloadDraftPreviewPdf(draftId);
+                await apiClient.downloadDraftPreviewPdf(draftId, previewId);
               } catch (error) {
                 console.error('Preview PDF download failed:', error);
                 alert('预览PDF下载失败，请重试');
@@ -177,12 +180,12 @@ export const ReportGenerator: React.FC<ReportGeneratorProps> = ({
           {isGenerating ? (
             <>
               <Loader2 className="w-5 h-5 animate-spin" />
-              <span>正在发布正式报告...</span>
+              <span>正在生成正式报告...</span>
             </>
           ) : (
             <>
               <FileText className="w-5 h-5" />
-              <span>确认发布正式报告</span>
+              <span>确认生成正式报告</span>
             </>
           )}
         </button>

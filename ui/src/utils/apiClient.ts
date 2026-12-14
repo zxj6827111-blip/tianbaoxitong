@@ -46,10 +46,11 @@ class ApiClient {
     return response.data;
   }
 
-  async uploadFile(file: File, year: number, unitId?: string, departmentId?: string) {
+  async uploadFile(file: File, year: number, unitId?: string, departmentId?: string, caliber: 'unit' | 'department' = 'unit') {
     const formData = new FormData();
     formData.append('file', file);
     formData.append('year', year.toString());
+    formData.append('caliber', caliber);
     if (unitId) {
       formData.append('unit_id', unitId);
     }
@@ -194,7 +195,7 @@ class ApiClient {
     return response.data;
   }
 
-  async generateReport(draftId: DraftId, payload?: { if_match_updated_at?: string | null }) {
+  async generateReport(draftId: DraftId, payload?: { if_match_updated_at?: string | null; preview_id: string; confirm: boolean }) {
     const response = await this.client.post(`/api/drafts/${draftId}/generate`, payload || {}, {
       // Report generation may take longer than default 15s (Excel fill + PDF conversion).
       timeout: 180000
@@ -219,7 +220,7 @@ class ApiClient {
     return response.data;
   }
 
-  async downloadPdf(versionId: number) {
+  async downloadPdf(versionId: DraftId) {
     const response = await this.client.get(`/api/report_versions/${versionId}/download/pdf`, {
       responseType: 'blob',
     });
@@ -235,7 +236,7 @@ class ApiClient {
     window.URL.revokeObjectURL(url);
   }
 
-  async downloadExcel(versionId: number) {
+  async downloadExcel(versionId: DraftId) {
     const response = await this.client.get(`/api/report_versions/${versionId}/download/excel`, {
       responseType: 'blob',
     });
@@ -251,8 +252,8 @@ class ApiClient {
     window.URL.revokeObjectURL(url);
   }
 
-  async downloadDraftPreviewPdf(draftId: DraftId) {
-    const blob = await this.getDraftPreviewPdfBlob(draftId);
+  async downloadDraftPreviewPdf(draftId: DraftId, previewId: string) {
+    const blob = await this.getDraftPreviewPdfBlob(draftId, previewId);
 
     const url = window.URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -264,22 +265,24 @@ class ApiClient {
     window.URL.revokeObjectURL(url);
   }
 
-  async getDraftPreviewPdfBlob(draftId: DraftId): Promise<Blob> {
+  async getDraftPreviewPdfBlob(draftId: DraftId, previewId: string): Promise<Blob> {
     const response = await this.client.get(`/api/drafts/${draftId}/preview/pdf`, {
+      params: { preview_id: previewId },
       responseType: 'blob'
     });
     return new Blob([response.data], { type: 'application/pdf' });
   }
 
-  async downloadDraftPreviewExcel(draftId: DraftId) {
+  async downloadDraftPreviewExcel(draftId: DraftId, previewId: string) {
     const response = await this.client.get(`/api/drafts/${draftId}/preview/excel`, {
+      params: { preview_id: previewId },
       responseType: 'blob'
     });
 
     const url = window.URL.createObjectURL(new Blob([response.data]));
     const link = document.createElement('a');
     link.href = url;
-    link.setAttribute('download', `draft_${draftId}_preview.xls`);
+    link.setAttribute('download', `draft_${draftId}_preview.xlsx`);
     document.body.appendChild(link);
     link.click();
     link.remove();
@@ -373,6 +376,7 @@ class ApiClient {
     role?: string;
     unit_id?: string | null;
     department_id?: string | null;
+    budget_department_id?: string | null;
     managed_unit_ids?: string[];
     can_create_budget?: boolean;
     can_create_final?: boolean;
@@ -389,6 +393,7 @@ class ApiClient {
     role?: string;
     unit_id?: string | null;
     department_id?: string | null;
+    budget_department_id?: string | null;
     managed_unit_ids?: string[];
     can_create_budget?: boolean;
     can_create_final?: boolean;
@@ -402,28 +407,148 @@ class ApiClient {
     return response.data;
   }
 
+  async getDashboardYears(params?: {
+    report_type?: string;
+    department_id?: string;
+    unit_id?: string;
+  }) {
+    const cacheKey = `dashboard:years:${JSON.stringify(params || {})}`;
+    return this.cachedGet(cacheKey, 5000, async () => {
+      const response = await this.client.get('/api/dashboard/years', { params });
+      return response.data;
+    });
+  }
+
+  async getDashboardOverview(params?: {
+    year?: number;
+    report_type?: string;
+    department_id?: string;
+    unit_id?: string;
+  }) {
+    const cacheKey = `dashboard:overview:${JSON.stringify(params || {})}`;
+    return this.cachedGet(cacheKey, 5000, async () => {
+      const response = await this.client.get('/api/dashboard/overview', { params });
+      return response.data;
+    });
+  }
+
+  async getDashboardDepartments(params?: {
+    year?: number;
+    report_type?: string;
+    q?: string;
+    sort_by?: string;
+    sort_direction?: string;
+    page?: number;
+    page_size?: number;
+  }) {
+    const cacheKey = `dashboard:departments:${JSON.stringify(params || {})}`;
+    return this.cachedGet(cacheKey, 5000, async () => {
+      const response = await this.client.get('/api/dashboard/departments', { params });
+      return response.data;
+    });
+  }
+
+  async getDashboardDepartment(departmentId: string, params?: {
+    year?: number;
+    report_type?: string;
+  }) {
+    const cacheKey = `dashboard:department:${departmentId}:${JSON.stringify(params || {})}`;
+    return this.cachedGet(cacheKey, 5000, async () => {
+      const response = await this.client.get(`/api/dashboard/departments/${departmentId}`, { params });
+      return response.data;
+    });
+  }
+
+  async getDashboardUnits(params?: {
+    year?: number;
+    report_type?: string;
+    department_id?: string;
+    q?: string;
+    sort_by?: string;
+    sort_direction?: string;
+    page?: number;
+    page_size?: number;
+  }) {
+    const cacheKey = `dashboard:units:${JSON.stringify(params || {})}`;
+    return this.cachedGet(cacheKey, 5000, async () => {
+      const response = await this.client.get('/api/dashboard/units', { params });
+      return response.data;
+    });
+  }
+
+  async getDashboardUnit(unitId: string, params?: {
+    year?: number;
+    report_type?: string;
+  }) {
+    const cacheKey = `dashboard:unit:${unitId}:${JSON.stringify(params || {})}`;
+    return this.cachedGet(cacheKey, 5000, async () => {
+      const response = await this.client.get(`/api/dashboard/units/${unitId}`, { params });
+      return response.data;
+    });
+  }
+
+  async getDashboardTrends(params: {
+    metric_code: string;
+    report_type?: string;
+    year_from?: number;
+    year_to?: number;
+    department_id?: string;
+    unit_id?: string;
+  }) {
+    const cacheKey = `dashboard:trends:${JSON.stringify(params || {})}`;
+    return this.cachedGet(cacheKey, 5000, async () => {
+      const response = await this.client.get('/api/dashboard/trends', { params });
+      return response.data;
+    });
+  }
+
+  async getDashboardSubjectBreakdown(params: {
+    year?: number;
+    report_type?: string;
+    department_id?: string;
+    unit_id?: string;
+    table_key?: string;
+    level?: string;
+    page?: number;
+    page_size?: number;
+  }) {
+    const cacheKey = `dashboard:subject-breakdown:${JSON.stringify(params || {})}`;
+    return this.cachedGet(cacheKey, 5000, async () => {
+      const response = await this.client.get('/api/dashboard/subject-breakdown', { params });
+      return response.data;
+    });
+  }
+
+  clearSessionCache() {
+    // Allocate new maps: delayed responses from a previous account must stay
+    // in that account's map even when they finish after the next login.
+    this.inflightGet = new Map();
+    this.getCache = new Map();
+  }
+
   private async cachedGet<T>(key: string, ttlMs: number, loader: () => Promise<T>): Promise<T> {
+    const { getCache, inflightGet } = this;
     const now = Date.now();
-    const cached = this.getCache.get(key);
+    const cached = getCache.get(key);
     if (cached && now - cached.at < ttlMs) {
       return cached.data as T;
     }
 
-    const inflight = this.inflightGet.get(key);
+    const inflight = inflightGet.get(key);
     if (inflight) {
       return inflight as Promise<T>;
     }
 
     const request = loader()
       .then((data) => {
-        this.getCache.set(key, { at: Date.now(), data });
+        getCache.set(key, { at: Date.now(), data });
         return data;
       })
       .finally(() => {
-        this.inflightGet.delete(key);
+        inflightGet.delete(key);
       });
 
-    this.inflightGet.set(key, request);
+    inflightGet.set(key, request);
     return request;
   }
 

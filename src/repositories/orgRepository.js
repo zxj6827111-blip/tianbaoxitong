@@ -17,7 +17,7 @@ const getDepartmentTreeWithCounts = async ({ year, district } = {}) => {
                  COUNT(*) AS archive_count,
                  BOOL_OR(is_locked) AS has_locked
           FROM history_actuals
-          WHERE ($1::int IS NULL OR year = ($1::int - 1))
+          WHERE ($1::int IS NULL OR year = $1)
           GROUP BY unit_id
         ) ha ON ha.unit_id = u.id
         LEFT JOIN (
@@ -45,7 +45,7 @@ const getDepartmentTreeWithCounts = async ({ year, district } = {}) => {
             WHERE unit_id IS NOT NULL
               AND report_type = 'BUDGET'
               AND category IN ('FUNCTION', 'STRUCTURE', 'TERMINOLOGY')
-              AND ($1::int IS NULL OR year = ($1::int - 1))
+              AND ($1::int IS NULL OR year = $1)
             GROUP BY unit_id
             HAVING COUNT(DISTINCT category) = 3
           ) base_candidates
@@ -142,7 +142,7 @@ const listUnits = async ({
              COUNT(*) AS archive_count,
              BOOL_OR(is_locked) AS has_locked
       FROM history_actuals
-      WHERE ($1::int IS NULL OR year = ($1::int - 1))
+      WHERE ($1::int IS NULL OR year = $1)
       GROUP BY unit_id
     ),
     pending AS (
@@ -170,7 +170,7 @@ const listUnits = async ({
         WHERE unit_id IS NOT NULL
           AND report_type = 'BUDGET'
           AND category IN ('FUNCTION', 'STRUCTURE', 'TERMINOLOGY')
-          AND ($1::int IS NULL OR year = ($1::int - 1))
+          AND ($1::int IS NULL OR year = $1)
         GROUP BY unit_id
         HAVING COUNT(DISTINCT category) = 3
       ) base_candidates
@@ -191,7 +191,7 @@ const listUnits = async ({
              COUNT(*) AS archive_count,
              BOOL_OR(is_locked) AS has_locked
       FROM history_actuals
-      WHERE ($1::int IS NULL OR year = ($1::int - 1))
+      WHERE ($1::int IS NULL OR year = $1)
       GROUP BY unit_id
     ),
     pending AS (
@@ -219,7 +219,7 @@ const listUnits = async ({
         WHERE unit_id IS NOT NULL
           AND report_type = 'BUDGET'
           AND category IN ('FUNCTION', 'STRUCTURE', 'TERMINOLOGY')
-          AND ($1::int IS NULL OR year = ($1::int - 1))
+          AND ($1::int IS NULL OR year = $1)
         GROUP BY unit_id
         HAVING COUNT(DISTINCT category) = 3
       ) base_candidates
@@ -282,7 +282,7 @@ const getUnitDetail = async ({ unitId, year }) => {
                COUNT(*) AS archive_count,
                BOOL_OR(is_locked) AS has_locked
         FROM history_actuals
-        WHERE ($1::int IS NULL OR year = ($1::int - 1))
+        WHERE ($1::int IS NULL OR year = $1)
         GROUP BY unit_id
       ),
       pending AS (
@@ -310,7 +310,7 @@ const getUnitDetail = async ({ unitId, year }) => {
           WHERE unit_id IS NOT NULL
             AND report_type = 'BUDGET'
             AND category IN ('FUNCTION', 'STRUCTURE', 'TERMINOLOGY')
-            AND ($1::int IS NULL OR year = ($1::int - 1))
+            AND ($1::int IS NULL OR year = $1)
           GROUP BY unit_id
           HAVING COUNT(DISTINCT category) = 3
         ) base_candidates
@@ -390,7 +390,7 @@ const getUnitBadges = async ({ unitId, year }) => {
                COUNT(*) AS archive_count,
                BOOL_OR(is_locked) AS has_locked
         FROM history_actuals
-        WHERE ($1::int IS NULL OR year = ($1::int - 1))
+        WHERE ($1::int IS NULL OR year = $1)
         GROUP BY unit_id
       ) archive ON archive.unit_id = u.id
       LEFT JOIN (
@@ -418,7 +418,7 @@ const getUnitBadges = async ({ unitId, year }) => {
           WHERE unit_id IS NOT NULL
             AND report_type = 'BUDGET'
             AND category IN ('FUNCTION', 'STRUCTURE', 'TERMINOLOGY')
-            AND ($1::int IS NULL OR year = ($1::int - 1))
+            AND ($1::int IS NULL OR year = $1)
           GROUP BY unit_id
           HAVING COUNT(DISTINCT category) = 3
         ) base_candidates

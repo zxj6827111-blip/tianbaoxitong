@@ -73,6 +73,7 @@ router.post('/login', async (req, res, next) => {
         roles: userWithRoles.roles || [],
         unit_id: userWithRoles.unit_id,
         department_id: userWithRoles.department_id,
+        budget_department_id: userWithRoles.budget_department_id,
         managed_unit_ids: Array.isArray(userWithRoles.managed_unit_ids)
           ? userWithRoles.managed_unit_ids
           : [],

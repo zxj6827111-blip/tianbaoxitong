@@ -1,15 +1,14 @@
 const crypto = require('node:crypto');
-const fsSync = require('node:fs');
 const fs = require('node:fs/promises');
-const path = require('node:path');
 const db = require('../db');
 const { AppError } = require('../errors');
 const logger = require('./logger');
-const { buildFinalValues } = require('./reportValuesService');
-const { renderExcel } = require('./reportExcelService');
+const { layoutRevision } = require('./budgetPublicLayout');
+const { loadBudgetDraft, verifyBudgetSource } = require('./budgetWorkflow');
+const { renderExcel, resolveTemplatePath } = require('./reportExcelService');
 const { renderPdfFromExcel } = require('./excelPdfService');
 const { validatePdfOutput } = require('./pdfPreflightService');
-const { getReportFilePath, reportDir } = require('./reportStorage');
+const { getReportFilePath } = require('./reportStorage');
 
 const parsePositiveInt = (value, fallback) => {
   const parsed = Number(value);
@@ -167,14 +166,6 @@ const computeSnapshotHash = (values) => {
   return crypto.createHash('sha256').update(Buffer.from(payload, 'utf8')).digest('hex');
 };
 
-const buildPreviewId = ({ draftId, userId }) => `preview_d${draftId}_u${userId}`;
-
-const getPreviewPdfPath = ({ draftId, userId }) =>
-  getLatestPreviewPath({ draftId, userId, extension: 'pdf' });
-
-const getPreviewExcelPath = ({ draftId, userId }) =>
-  getLatestPreviewPath({ draftId, userId, extension: 'xlsx' });
-
 const tryAcquireGenerationSlot = async () => {
   const client = await db.getClient();
   try {
@@ -258,239 +249,128 @@ const withGenerationSlot = async (taskFn, options = {}) => {
   }
 };
 
-const listPreviewArtifacts = ({ draftId, userId, extension }) => {
-  const previewId = buildPreviewId({ draftId, userId });
-  const prefix = `${previewId}_preview`;
-  const suffix = `.${extension}`;
-  const fallback = getReportFilePath({ reportVersionId: previewId, suffix: `preview.${extension}` });
-
-  let entries;
-  try {
-    entries = fsSync.readdirSync(reportDir, { withFileTypes: true });
-  } catch (error) {
-    if (error && error.code === 'ENOENT') {
-      return [];
-    }
-    return [{
-      path: fallback,
-      mtimeMs: -1
-    }];
-  }
-
-  return entries
-    .filter((entry) => entry.isFile() && entry.name.startsWith(prefix) && entry.name.endsWith(suffix))
-    .map((entry) => {
-      const filePath = path.join(reportDir, entry.name);
-      try {
-        const stat = fsSync.statSync(filePath);
-        return {
-          path: filePath,
-          mtimeMs: Number(stat.mtimeMs || 0)
-        };
-      } catch {
-        return null;
-      }
-    })
-    .filter(Boolean)
-    .sort((a, b) => b.mtimeMs - a.mtimeMs);
+const invalid = (message, code = 'PREVIEW_STALE') => {
+  throw new AppError({ statusCode: 409, code, message });
 };
-
-const getLatestPreviewPath = ({ draftId, userId, extension }) => {
-  const artifacts = listPreviewArtifacts({ draftId, userId, extension });
-  if (artifacts.length > 0) {
-    return artifacts[0].path;
+const digest = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+const batchPaths = id => ({
+  excelPath: getReportFilePath({ reportVersionId: 'budget_' + id, suffix: 'report.xlsx' }),
+  pdfPath: getReportFilePath({ reportVersionId: 'budget_' + id, suffix: 'report.pdf' })
+});
+const snapshotFor = async (draft, client) => {
+  if (!draft.source_identity || draft.stage !== 'BUDGET' || draft.source_identity.category !== 'BUDGET') {
+    invalid('旧草稿没有完整原件核验信息，请重新上传本年度预算查询表。历史正式文件仍可下载。', 'SOURCE_VERIFICATION_REQUIRED');
   }
-  return getReportFilePath({
-    reportVersionId: buildPreviewId({ draftId, userId }),
-    suffix: `preview.${extension}`
+  const { values, issues } = await loadBudgetDraft(draft, client);
+  if (issues.length) invalid(issues[0].message, 'FATAL_VALIDATION');
+  const sourcePath = await verifyBudgetSource(draft, values, client);
+  const templateSha = digest(await fs.readFile(resolveTemplatePath(draft.caliber)));
+  const snapshotHash = computeSnapshotHash({
+    draftId: draft.id, uploadId: draft.upload_id, unitId: draft.unit_id, departmentId: draft.department_id,
+    year: draft.year, caliber: draft.caliber, template: draft.template_version, templateSha,
+    sourceSha: draft.file_hash, layoutRevision, issuerName: draft.unit_name, values
   });
+  return { sourcePath, templateSha, snapshotHash, values };
 };
 
-const cleanupOldPreviewArtifacts = async ({ draftId, userId, extension, keep = 4 }) => {
-  const artifacts = listPreviewArtifacts({ draftId, userId, extension });
-  if (artifacts.length <= keep) {
-    return;
+async function readBatch(row) {
+  const { pdfPath, excelPath } = batchPaths(row.id);
+  const [pdf, excel] = await Promise.all([fs.readFile(pdfPath), fs.readFile(excelPath)])
+    .catch(() => invalid('批次文件缺失，请重新生成预览。', 'PREVIEW_INCOMPLETE'));
+  if (digest(pdf) !== row.pdf_sha || digest(excel) !== row.excel_sha) {
+    invalid('预览批次文件校验不一致，请重新生成预览。', 'PREVIEW_CHANGED');
   }
+  return { pdf, excel, pdfPath, excelPath };
+}
 
-  const stale = artifacts.slice(keep);
-  await Promise.all(stale.map(async (artifact) => {
-    try {
-      await fs.unlink(artifact.path);
-    } catch {
-      // Ignore stale cleanup failures.
-    }
-  }));
-};
-
-const getNextReportVersionNo = async (draftId, client) => {
-  const result = await client.query(
-    `SELECT COALESCE(MAX(version_no), 0) AS max_no
-     FROM report_version
-     WHERE draft_id = $1`,
-    [draftId]
-  );
-  return Number(result.rows[0].max_no) + 1;
-};
-
-const createReportVersion = async ({ draftId, templateVersion, draftSnapshotHash, userId }, client) => {
-  let attempt = 0;
-  const versionConstraintNames = new Set([
-    'report_version_uniq_draft_id_version_no',
-    'report_version_draft_id_version_no_key'
-  ]);
-  while (attempt < 5) {
-    const versionNo = await getNextReportVersionNo(draftId, client);
-    try {
-      const result = await client.query(
-        `INSERT INTO report_version
-          (draft_id, version_no, generated_at, template_version, draft_snapshot_hash, is_frozen, created_by)
-         VALUES ($1, $2, now(), $3, $4, true, $5)
-         RETURNING id`,
-        [draftId, versionNo, templateVersion, draftSnapshotHash, userId]
-      );
-      return result.rows[0].id;
-    } catch (error) {
-      const detail = String(error?.detail || '');
-      const isVersionConflict = error?.code === '23505'
-        && (versionConstraintNames.has(String(error?.constraint || ''))
-          || detail.includes('(draft_id, version_no)'));
-      if (isVersionConflict) {
-        attempt += 1;
-        continue;
-      }
-      throw error;
-    }
+async function getPreviewBatch({ draft, userId, previewId }, client = db) {
+  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(previewId || '')) {
+    invalid('请先生成并核对当前版本的预览。', 'PREVIEW_REQUIRED');
   }
-  throw new AppError({
-    statusCode: 409,
-    code: 'CONCURRENCY_ERROR',
-    message: 'Failed to generate report version due to high concurrency. Please try again later.'
-  });
-};
+  const { rows } = await client.query(`SELECT p.* FROM budget_preview p JOIN report_draft d ON d.id=p.draft_id
+    WHERE p.id=$1 AND p.draft_id=$2 AND p.user_id=$3 AND p.revision=d.updated_at AND p.confirmed_version IS NULL`,
+  [previewId, draft.id, userId]);
+  if (!rows[0]) invalid('该预览不属于当前账号和草稿版本，或已确认。请刷新并重新预览。');
+  return rows[0];
+}
 
-const updateReportFiles = async ({ reportVersionId, pdfPath, pdfSha, excelPath, excelSha }, client) => {
-  await client.query(
-    `UPDATE report_version
-     SET pdf_path = $1,
-         pdf_sha256 = $2,
-         excel_path = $3,
-         excel_sha256 = $4,
-         updated_at = now()
-     WHERE id = $5`,
-    [pdfPath, pdfSha, excelPath, excelSha, reportVersionId]
-  );
-};
-
-const generateReportVersion = async ({ draftId, userId }) => {
-  const payload = await buildFinalValues(draftId);
-  if (!payload) {
-    throw new AppError({
-      statusCode: 404,
-      code: 'DRAFT_NOT_FOUND',
-      message: 'Draft not found'
-    });
-  }
-
-  const snapshotHash = computeSnapshotHash(payload.values);
-
-  const client = await db.getClient();
-  let reportVersionId = null;
-  let previewPdfPath = null;
+async function generateReportPreview({ draft, userId }) {
+  const previewId = crypto.randomUUID();
+  const { excelPath, pdfPath } = batchPaths(previewId);
+  const reportVersionId = 'budget_' + previewId;
+  const { values, templateSha, snapshotHash, sourcePath } = await snapshotFor(draft, db);
+  let writingManifest = false;
   try {
-    await client.query('BEGIN');
-    reportVersionId = await createReportVersion({
-      draftId,
-      templateVersion: payload.draft.template_version,
-      draftSnapshotHash: snapshotHash,
-      userId
-    }, client);
-
-    await client.query('COMMIT');
-
-    const { excelPath, excelSha, previewPdf } = await withGenerationSlot(async () => {
-      const excelRes = await renderExcel({
-        values: payload.values,
-        reportVersionId,
-        draftSnapshotHash: snapshotHash,
-        sourcePath: payload.uploadFilePath,
-        year: payload.draft.year,
-        caliber: payload.draft.caliber || 'unit'
-      });
-
-      const previewPdfSuffix = 'report.preview.pdf';
-      const pdfRes = await renderPdfFromExcel({
-        excelPath: excelRes.excelPath,
-        reportVersionId,
-        suffix: previewPdfSuffix
-      });
-      return { ...excelRes, previewPdf: pdfRes };
-    }, { operation: 'generate' });
-
-    previewPdfPath = previewPdf.pdfPath;
-    await validatePdfOutput({ pdfPath: previewPdf.pdfPath });
-
-    const finalPdfPath = getReportFilePath({ reportVersionId, suffix: 'report.pdf' });
-    await fs.rename(previewPdf.pdfPath, finalPdfPath);
-    previewPdfPath = null;
-
-    await client.query('BEGIN');
-    await updateReportFiles({
-      reportVersionId,
-      pdfPath: finalPdfPath,
-      pdfSha: previewPdf.pdfSha,
-      excelPath,
-      excelSha
-    }, client);
-    await client.query('COMMIT');
-
-    return {
-      reportVersionId,
-      draftSnapshotHash: snapshotHash,
-      pdfPath: finalPdfPath,
-      excelPath
-    };
-  } catch (error) {
-    if (previewPdfPath) {
-      try {
-        await fs.unlink(previewPdfPath);
-      } catch (unlinkError) {
-        // Ignore cleanup failures for temp preview files.
-      }
+    const { preflight, pdfSha, excelSha } = await withGenerationSlot(async () => {
+      const identity = { year: draft.year, caliber: draft.caliber, unitName: draft.unit_name, departmentName: draft.department_name };
+      const excel = await renderExcel({ ...identity, values, reportVersionId, draftSnapshotHash: snapshotHash, sourcePath,
+        expectedSourceSha: draft.file_hash, suffix: 'report.xlsx' });
+      if (excel.excelPath !== excelPath || excel.templateSha !== templateSha) invalid('模板已更新，请重新生成预览。');
+      const pdf = await renderPdfFromExcel({ excelPath, reportVersionId, suffix: 'report.pdf' });
+      if (pdf.pdfPath !== pdfPath) invalid('预览批次不一致。');
+      const preflight = await validatePdfOutput({ pdfPath, excelPath, ...identity });
+      await readBatch({ id: previewId, pdf_sha: pdf.pdfSha, excel_sha: excel.excelSha });
+      return { preflight, pdfSha: pdf.pdfSha, excelSha: excel.excelSha };
+    }, { operation: 'preview' });
+    writingManifest = true;
+    const saved = await db.query(`INSERT INTO budget_preview
+      (id,draft_id,user_id,revision,snapshot_hash,template_sha,source_sha,pdf_sha,excel_sha)
+      SELECT $1,id,$2,updated_at,$3,$4,$5,$6,$7 FROM report_draft
+      WHERE id=$8 AND date_trunc('milliseconds',updated_at)=$9::timestamptz`,
+    [previewId, userId, snapshotHash, templateSha, draft.file_hash, pdfSha, excelSha, draft.id, draft.updated_at]);
+    if (!saved.rowCount) {
+      writingManifest = false;
+      invalid('生成时草稿已变化，请刷新后重新核对。', 'STALE_DRAFT');
     }
-    try {
-      await client.query('ROLLBACK');
-    } catch (rollbackError) {
-      // Ignore rollback failures when no active transaction exists.
-    }
-
-    // If rendering failed after version creation, clean the half-baked version row.
-    if (reportVersionId) {
-      try {
-        await client.query('BEGIN');
-        await client.query(
-          `DELETE FROM report_version
-           WHERE id = $1
-             AND (pdf_path IS NULL OR pdf_path = '')
-             AND (excel_path IS NULL OR excel_path = '')`,
-          [reportVersionId]
-        );
-        await client.query('COMMIT');
-      } catch (cleanupError) {
-        try {
-          await client.query('ROLLBACK');
-        } catch (cleanupRollbackError) {
-          // Ignore cleanup rollback errors.
-        }
-        logger.error('report_version_cleanup_failed', { error: cleanupError, reportVersionId });
-      }
-    }
-    throw error;
-  } finally {
-    client.release();
+    return { previewId, preflight, snapshotHash, templateSha, pdfSha, excelSha };
+  } catch (err) {
+    if (!writingManifest) await Promise.all([excelPath, pdfPath].map(file => fs.unlink(file).catch(() => {})));
+    throw err;
   }
-};
+}
+
+// The caller owns the transaction and holds a lock on the submitted draft.
+// Only the already reviewed pair is promoted: there is no second render.
+async function generateReportVersion({ draft, userId, previewId }, client) {
+  const row = await getPreviewBatch({ draft, userId, previewId }, client);
+  const { snapshotHash, templateSha, values } = await snapshotFor(draft, client);
+  if (row.template_sha !== templateSha || row.source_sha !== draft.file_hash || row.snapshot_hash !== snapshotHash) {
+    invalid('原件、模板或补录已变化，请刷新后重新预览。');
+  }
+  const { pdfPath, excelPath } = await readBatch(row);
+  const provenance = {
+    layout_revision: layoutRevision, preview_id: row.id, source_id: draft.upload_id, source_sha256: row.source_sha,
+    template_sha256: row.template_sha, year: draft.year, caliber: draft.caliber, name: draft.unit_name
+  };
+  // Preserve attribution at freeze, never expose internal evidence notes in a
+  // downloaded report or receipt. Hashes are commitments, not source verification.
+  const { citation, ...reference } = values.prior_reference;
+  provenance.prior_budget = reference;
+  if (reference.mode === 'uploaded') provenance.prior_budget.source_sha256 = citation.slice(-64);
+  provenance.manual_source_hashes = Object.fromEntries(Object.entries(values.manual_inputs)
+    .filter(([key, row]) => key.endsWith('_source') && row.value_text && (key !== 'prior_source' || reference.mode === 'manual'))
+    .map(([key, row]) => [key, digest(row.value_text)]));
+  const { rows } = await client.query(`INSERT INTO report_version
+    (draft_id,version_no,generated_at,template_version,draft_snapshot_hash,is_frozen,created_by,
+     pdf_path,pdf_sha256,excel_path,excel_sha256,provenance_summary)
+    SELECT $1,COALESCE(max(version_no),0)+1,now(),$2,$3,true,$4,$5,$6,$7,$8,$9
+    FROM report_version WHERE draft_id=$1 RETURNING id`,
+  [draft.id, draft.template_version, snapshotHash, userId, pdfPath, row.pdf_sha, excelPath, row.excel_sha, JSON.stringify(provenance)]);
+  const linked = await client.query('UPDATE budget_preview SET confirmed_version=$1 WHERE id=$2 AND confirmed_version IS NULL',
+    [rows[0].id, previewId]);
+  if (!linked.rowCount) invalid('批次已确认，请刷新后查看正式版本。');
+  return { reportVersionId: rows[0].id, draftSnapshotHash: snapshotHash, ...provenance };
+}
+
+async function readPreview(params) {
+  const row = await getPreviewBatch(params);
+  return readBatch(row);
+}
 
 const getReportVersion = async (reportVersionId) => {
+  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(reportVersionId)) {
+    throw new AppError({ statusCode: 400, code: 'INVALID_REPORT_ID', message: '请指定有效的报告版本编号。' });
+  }
   const result = await db.query(
     `SELECT id, draft_id, template_version, draft_snapshot_hash, pdf_path, pdf_sha256,
             excel_path, excel_sha256, is_frozen
@@ -499,69 +379,6 @@ const getReportVersion = async (reportVersionId) => {
     [reportVersionId]
   );
   return result.rows[0];
-};
-
-const generateReportPreview = async ({ draftId, userId }) => {
-  const payload = await buildFinalValues(draftId);
-  if (!payload) {
-    throw new AppError({
-      statusCode: 404,
-      code: 'DRAFT_NOT_FOUND',
-      message: 'Draft not found'
-    });
-  }
-
-  const snapshotHash = computeSnapshotHash(payload.values);
-  const previewId = buildPreviewId({ draftId, userId });
-  const previewRunId = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-  let excelPath = null;
-  let pdfPath = null;
-  try {
-    const previewRes = await withGenerationSlot(async () => {
-      const excelResult = await renderExcel({
-        values: payload.values,
-        reportVersionId: previewId,
-        draftSnapshotHash: snapshotHash,
-        sourcePath: payload.uploadFilePath,
-        year: payload.draft.year,
-        caliber: payload.draft.caliber || 'unit',
-        suffix: `preview.${previewRunId}.xlsx`
-      });
-
-      const previewPdf = await renderPdfFromExcel({
-        excelPath: excelResult.excelPath,
-        reportVersionId: previewId,
-        suffix: `preview.${previewRunId}.pdf`
-      });
-
-      return { excelResult, previewPdf };
-    }, { operation: 'preview' });
-
-    excelPath = previewRes.excelResult.excelPath;
-    const previewPdf = previewRes.previewPdf;
-    pdfPath = previewPdf.pdfPath;
-
-    const preflight = await validatePdfOutput({ pdfPath: previewPdf.pdfPath });
-    await cleanupOldPreviewArtifacts({ draftId, userId, extension: 'xlsx' });
-    await cleanupOldPreviewArtifacts({ draftId, userId, extension: 'pdf' });
-
-    return {
-      previewId,
-      pdfPath: previewPdf.pdfPath,
-      excelPath,
-      preflight
-    };
-  } catch (error) {
-    for (const filePath of [pdfPath, excelPath]) {
-      if (!filePath) continue;
-      try {
-        await fs.unlink(filePath);
-      } catch (cleanupError) {
-        // Ignore preview temp cleanup failures.
-      }
-    }
-    throw error;
-  }
 };
 
 const getGlobalRunningLockCount = async () => {
@@ -638,7 +455,6 @@ module.exports = {
   getReportVersion,
   computeSnapshotHash,
   generateReportPreview,
-  getPreviewPdfPath,
-  getPreviewExcelPath,
+  readPreview,
   getReportGenerationMetrics
 };

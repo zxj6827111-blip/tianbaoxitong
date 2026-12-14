@@ -84,7 +84,26 @@ const ensureDepartmentExists = async (client, departmentId) => {
   };
 };
 
-const resolveScopeByRole = async ({ client, roleName, unitId, departmentId, managedUnitIds = [] }) => {
+const resolveScopeByRole = async ({
+  client, roleName, unitId, departmentId, managedUnitIds = [], budgetDepartmentId,
+  canCreateBudget, canCreateFinal, revokeRollup = false
+}) => {
+  if (budgetDepartmentId) {
+    if (roleName !== 'reporter' || departmentId || unitId || managedUnitIds.length
+      || !canCreateBudget || canCreateFinal
+      || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(budgetDepartmentId)) {
+      throw new AppError({ statusCode: 400, code: 'INVALID_BUDGET_DEPARTMENT_SCOPE',
+        message: '部门预算专账号仅允许填报员绑定一个部门汇总，不可兼管单位或其他报告。' });
+    }
+    const department = await ensureDepartmentExists(client, budgetDepartmentId);
+    return { unit_id: null, department_id: null, managed_unit_ids: [], budget_department_id: department.department_id };
+  }
+  // Revocation alone must not expand an empty unit selection to all children.
+  if (revokeRollup && roleName === 'reporter' && !unitId && !managedUnitIds.length) {
+    if (departmentId) throw new AppError({ statusCode: 400, code: 'VALIDATION_ERROR', message: '切换为单位填报时须明确指定单位。' });
+    return { unit_id: null, department_id: null, managed_unit_ids: [] };
+  }
+
   if (roleName === 'admin' || roleName === 'maintainer') {
     return {
       unit_id: null,
@@ -214,6 +233,7 @@ const listUsers = async () => {
             u.display_name,
             u.unit_id,
             u.department_id,
+            u.budget_department_id,
             u.managed_unit_ids,
             u.can_create_budget,
             u.can_create_final,
@@ -226,7 +246,7 @@ const listUsers = async () => {
      FROM users u
      LEFT JOIN user_roles ur ON ur.user_id = u.id
      LEFT JOIN roles r ON r.id = ur.role_id
-     LEFT JOIN org_department dep ON dep.id = u.department_id
+     LEFT JOIN org_department dep ON dep.id = COALESCE(u.budget_department_id, u.department_id)
      LEFT JOIN org_unit unit ON unit.id = u.unit_id
      LEFT JOIN org_unit managed_unit ON managed_unit.id = ANY(u.managed_unit_ids)
      GROUP BY u.id, dep.name, unit.name
@@ -239,6 +259,7 @@ const listUsers = async () => {
     display_name: row.display_name || '',
     unit_id: row.unit_id ? String(row.unit_id) : null,
     department_id: row.department_id ? String(row.department_id) : null,
+    budget_department_id: row.budget_department_id || null,
     managed_unit_ids: Array.isArray(row.managed_unit_ids) ? row.managed_unit_ids.map((value) => String(value)) : [],
     managed_unit_names: Array.isArray(row.managed_unit_names) ? row.managed_unit_names : [],
     can_create_budget: row.can_create_budget !== false,
@@ -284,8 +305,9 @@ router.post('/', async (req, res, next) => {
     const requestedUnitId = normalizeNullable(req.body?.unit_id);
     const requestedDepartmentId = normalizeNullable(req.body?.department_id);
     const requestedManagedUnitIds = normalizeIdArray(req.body?.managed_unit_ids) || [];
+    const budgetDepartmentId = normalizeNullable(req.body?.budget_department_id);
     const canCreateBudget = normalizeBoolean(req.body?.can_create_budget, true);
-    const canCreateFinal = normalizeBoolean(req.body?.can_create_final, true);
+    const canCreateFinal = normalizeBoolean(req.body?.can_create_final, !budgetDepartmentId);
 
     if (!username) {
       throw new AppError({
@@ -306,6 +328,9 @@ router.post('/', async (req, res, next) => {
     const scope = await resolveScopeByRole({
       client,
       roleName,
+      budgetDepartmentId,
+      canCreateBudget,
+      canCreateFinal,
       unitId: requestedUnitId,
       departmentId: requestedDepartmentId,
       managedUnitIds: requestedManagedUnitIds
@@ -322,9 +347,10 @@ router.post('/', async (req, res, next) => {
          department_id,
          managed_unit_ids,
          can_create_budget,
-         can_create_final
+         can_create_final,
+         budget_department_id
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
        RETURNING id`,
       [
         username,
@@ -334,7 +360,8 @@ router.post('/', async (req, res, next) => {
         scope.department_id,
         scope.managed_unit_ids,
         canCreateBudget,
-        canCreateFinal
+        canCreateFinal,
+        scope.budget_department_id || null
       ]
     );
     const userId = String(insertResult.rows[0].id);
@@ -355,6 +382,7 @@ router.post('/', async (req, res, next) => {
         role: roleName,
         unit_id: scope.unit_id,
         department_id: scope.department_id,
+        budget_department_id: scope.budget_department_id || null,
         managed_unit_ids: scope.managed_unit_ids,
         can_create_budget: canCreateBudget,
         can_create_final: canCreateFinal
@@ -405,6 +433,7 @@ router.put('/:id', async (req, res, next) => {
               display_name,
               unit_id,
               department_id,
+              budget_department_id,
               managed_unit_ids,
               can_create_budget,
               can_create_final
@@ -457,19 +486,26 @@ router.put('/:id', async (req, res, next) => {
     const requestedManagedUnitIds = req.body?.managed_unit_ids !== undefined
       ? (normalizeIdArray(req.body?.managed_unit_ids) || [])
       : (Array.isArray(existingUser.managed_unit_ids) ? existingUser.managed_unit_ids.map((value) => String(value)) : []);
-    const scope = await resolveScopeByRole({
-      client,
-      roleName: nextRole,
-      unitId: requestedUnitId,
-      departmentId: requestedDepartmentId,
-      managedUnitIds: requestedManagedUnitIds
-    });
+    const budgetDepartmentId = req.body?.budget_department_id !== undefined
+      ? normalizeNullable(req.body.budget_department_id) : existingUser.budget_department_id;
     const nextCanCreateBudget = req.body?.can_create_budget !== undefined
       ? normalizeBoolean(req.body?.can_create_budget, true)
       : existingUser.can_create_budget !== false;
     const nextCanCreateFinal = req.body?.can_create_final !== undefined
       ? normalizeBoolean(req.body?.can_create_final, true)
-      : existingUser.can_create_final !== false;
+      : !budgetDepartmentId && existingUser.can_create_final !== false;
+
+    const scope = await resolveScopeByRole({
+      client,
+      roleName: nextRole,
+      budgetDepartmentId,
+      canCreateBudget: nextCanCreateBudget,
+      canCreateFinal: nextCanCreateFinal,
+      revokeRollup: Boolean(existingUser.budget_department_id && req.body?.budget_department_id === null),
+      unitId: requestedUnitId,
+      departmentId: requestedDepartmentId,
+      managedUnitIds: requestedManagedUnitIds
+    });
 
     const password = req.body?.password !== undefined ? String(req.body.password || '') : null;
     const passwordHash = password
@@ -486,6 +522,7 @@ router.put('/:id', async (req, res, next) => {
            can_create_budget = $6,
            can_create_final = $7,
            password_hash = COALESCE($8, password_hash),
+           budget_department_id = $10,
            updated_at = NOW()
        WHERE id = $9`,
       [
@@ -497,7 +534,8 @@ router.put('/:id', async (req, res, next) => {
         nextCanCreateBudget,
         nextCanCreateFinal,
         passwordHash,
-        userId
+        userId,
+        scope.budget_department_id || null
       ]
     );
 
@@ -519,9 +557,11 @@ router.put('/:id', async (req, res, next) => {
         role: nextRole,
         unit_id: scope.unit_id,
         department_id: scope.department_id,
+        budget_department_id: scope.budget_department_id || null,
         managed_unit_ids: scope.managed_unit_ids,
         can_create_budget: nextCanCreateBudget,
         can_create_final: nextCanCreateFinal,
+        previous_budget_department_id: existingUser.budget_department_id,
         password_changed: Boolean(password)
       }
     });

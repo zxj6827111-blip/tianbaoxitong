@@ -4,7 +4,7 @@ const path = require('node:path');
 const XLSX = require('xlsx');
 const db = require('../db');
 const { AppError } = require('../errors');
-const { requireAuth, requireScope, isAdminLike } = require('../middleware/auth');
+const { requireAuth, requireScope, requireBudgetScope } = require('../middleware/auth');
 const { HISTORY_ACTUAL_KEYS } = require('../services/historyActualsConfig');
 const {
   LINE_ITEM_KEY_SET,
@@ -17,13 +17,12 @@ const { fetchIssues, getDraftOrThrow, runValidation } = require('../services/val
 const {
   generateReportVersion,
   generateReportPreview,
-  getPreviewPdfPath,
-  getPreviewExcelPath
+  readPreview
 } = require('../services/reportService');
 const { sanitizeManualInputRow, sanitizeManualTextByKey } = require('../services/manualTextSanitizer');
 const { createSuggestion, listDraftSuggestions } = require('../repositories/suggestionRepository');
 const { getUploadFilePath } = require('../services/uploadStorage');
-const { reportDir } = require('../services/reportStorage');
+const { getPriorSources, checkInputs, loadBudgetDraft, CURRENT } = require('../services/budgetWorkflow');
 const { extractHistoryFactsFromTableData } = require('../services/historyFactAutoExtractor');
 const { recalculateSheetFormulaCells } = require('../services/excelFormulaEvaluator');
 
@@ -145,77 +144,6 @@ const budgetTableCache = new Map();
 const normalizeSheetName = (name) => String(name || '').replace(/\s+/g, '');
 const normalizeDiagText = (value) => normalizeSheetName(value).replace(/[“”"']/g, '');
 
-const isPathInside = (targetPath, parentDir) => {
-  const normalizedTarget = path.resolve(targetPath);
-  const normalizedParent = path.resolve(parentDir);
-  const rel = path.relative(normalizedParent, normalizedTarget);
-  return rel && !rel.startsWith('..') && !path.isAbsolute(rel);
-};
-
-const sendFileOr404 = async (res, filePath, contentType, filename) => {
-  if (!filePath) {
-    throw new AppError({
-      statusCode: 404,
-      code: 'FILE_NOT_FOUND',
-      message: 'File not found'
-    });
-  }
-
-  const resolved = path.resolve(filePath);
-  if (!isPathInside(resolved, reportDir)) {
-    throw new AppError({
-      statusCode: 404,
-      code: 'FILE_NOT_FOUND',
-      message: 'File not found'
-    });
-  }
-
-  try {
-    await fs.access(resolved);
-  } catch (error) {
-    if (error.code === 'ENOENT') {
-      throw new AppError({
-        statusCode: 404,
-        code: 'FILE_NOT_FOUND',
-        message: 'File not found'
-      });
-    }
-    throw error;
-  }
-
-  res.setHeader('Content-Type', contentType);
-  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-  await new Promise((resolve, reject) => {
-    res.sendFile(resolved, (error) => {
-      if (!error) {
-        resolve();
-        return;
-      }
-
-      if (error.code === 'ENOENT' || error.statusCode === 404) {
-        reject(new AppError({
-          statusCode: 404,
-          code: 'FILE_NOT_FOUND',
-          message: 'File not found'
-        }));
-        return;
-      }
-
-      reject(error);
-    });
-  });
-};
-
-const previewExistsForDraft = async ({ draftId, userId }) => {
-  const previewPath = path.resolve(getPreviewPdfPath({ draftId, userId }));
-  try {
-    await fs.access(previewPath);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
 const trimTrailingEmptyCells = (row) => {
   const values = Array.isArray(row) ? row.map((value) => (value === null || value === undefined ? '' : String(value))) : [];
   let end = values.length - 1;
@@ -237,8 +165,8 @@ const trimTrailingEmptyRows = (rows) => {
   return rows.slice(0, end + 1);
 };
 
-const extractSheetRows = (sheet) => {
-  recalculateSheetFormulaCells(sheet);
+const extractSheetRows = (sheet, verified = false) => {
+  if (!verified) recalculateSheetFormulaCells(sheet);
   const rawRows = XLSX.utils.sheet_to_json(sheet, {
     header: 1,
     raw: false,
@@ -338,8 +266,16 @@ const toFiniteNumberOrNull = (value) => {
   return parsed;
 };
 
-const loadPreviousBudgetValuesByKey = async ({ unitId, year, keys }) => {
+const loadPreviousBudgetValuesByKey = async ({ unitId, year, keys, draft }) => {
   const result = new Map();
+  if (draft?.source_identity) {
+    const { values } = await loadBudgetDraft(draft);
+    for (const k of keys) {
+      const yuan = values.manual_inputs['prev_' + k]?.value_numeric;
+      if (Number.isFinite(yuan)) result.set(k, { value: yuan / 10000, source: 'confirmed_prior_budget' });
+    }
+    return result;
+  }
   if (!unitId || !year || !Array.isArray(keys) || keys.length === 0) {
     return result;
   }
@@ -362,7 +298,7 @@ const loadPreviousBudgetValuesByKey = async ({ unitId, year, keys }) => {
          WHEN 'FINAL' THEN 1
          ELSE 2
        END ASC`,
-    [unitId, prevYear, ['BUDGET', 'FINAL'], keys]
+    [unitId, prevYear, ['BUDGET'], keys]
   );
 
   historyResult.rows.forEach((row) => {
@@ -379,7 +315,8 @@ const loadPreviousBudgetValuesByKey = async ({ unitId, year, keys }) => {
   const factsResult = await db.query(
     `SELECT key, value_numeric
      FROM facts_budget
-     WHERE unit_id = $1 AND year = $2 AND key = ANY($3)`,
+     WHERE unit_id = $1 AND year = $2 AND key = ANY($3)
+       AND upload_id IN (SELECT id FROM upload_job WHERE stage='BUDGET' AND caliber='unit' AND source_identity IS NULL)`,
     [unitId, prevYear, keys]
   );
 
@@ -485,7 +422,12 @@ const loadDraftBudgetTables = async (draft) => {
   const filePath = getUploadFilePath(upload.id, upload.file_name);
   let workbook;
   try {
-    workbook = XLSX.readFile(filePath, {
+    if (draft.source_identity) {
+      const { readBudgetSource } = require('../services/budgetSource');
+      const read = readBudgetSource(filePath, { year: draft.year, caliber: draft.caliber, unitName: draft.unit_name, departmentName: draft.department_name });
+      if (draft.file_hash !== read.identity.sha256) throw new AppError({ statusCode: 409, code: 'SOURCE_CHANGED', message: '原件已变化，请重新导入。' });
+      workbook = read.workbook;
+    } else workbook = XLSX.readFile(filePath, {
       cellFormula: true,
       cellHTML: false,
       cellNF: true,
@@ -506,7 +448,10 @@ const loadDraftBudgetTables = async (draft) => {
   const tableMap = new Map();
 
   for (const def of BUDGET_TABLE_DEFS) {
-    const sheetName = matchSheet(sheetNames, def.patterns);
+    const source = draft.source_identity?.sheets[BUDGET_TABLE_DEFS.indexOf(def)];
+    const sheetName = draft.source_identity
+      ? (source && sheetNames.includes(source.name) ? source.name : null)
+      : matchSheet(sheetNames, def.patterns);
     if (!sheetName) {
       tableMap.set(def.key, {
         key: def.key,
@@ -521,12 +466,14 @@ const loadDraftBudgetTables = async (draft) => {
     }
 
     const sheet = workbook.Sheets[sheetName];
-    const rows = extractSheetRows(sheet);
+    const rows = extractSheetRows(sheet, !!draft.source_identity);
     tableMap.set(def.key, {
       key: def.key,
       title: def.title,
       sheet_name: sheetName,
       status: 'READY',
+      source_status: source?.status,
+      source_unit: source?.unit,
       row_count: rows.length,
       col_count: getColumnCount(rows),
       rows
@@ -539,6 +486,7 @@ const loadDraftBudgetTables = async (draft) => {
     available_sheets: sheetNames
   };
 
+  if (budgetTableCache.size >= 32) budgetTableCache.delete(budgetTableCache.keys().next().value);
   budgetTableCache.set(cacheKey, {
     at: Date.now(),
     payload
@@ -567,6 +515,14 @@ const parseIfMatchUpdatedAt = (value) => {
   }
 
   return normalized;
+};
+
+const ensureRevision = (draft, body) => {
+  const supplied = parseIfMatchUpdatedAt(body?.if_match_updated_at);
+  if (draft.source_identity && (!supplied || Date.parse(supplied) !== new Date(draft.updated_at).getTime())) {
+    throw new AppError({ statusCode: 409, code: 'STALE_DRAFT', message: '当前草稿已变化，请刷新后再操作。' });
+  }
+  return supplied;
 };
 
 const throwStaleOrNotFound = async (client, draftId) => {
@@ -602,9 +558,9 @@ const updateDraftState = async ({ client, draftId, status, ifMatchUpdatedAt = nu
   const result = await client.query(
     `UPDATE report_draft
      SET status = $1,
-         updated_at = now()
+         updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 millisecond')
      WHERE ${where}
-     RETURNING id, unit_id, year, template_version, status, upload_id, created_by, created_at, updated_at`,
+     RETURNING id, unit_id, budget_department_id, year, template_version, status, upload_id, created_by, created_at, updated_at`,
     params
   );
 
@@ -614,10 +570,8 @@ const updateDraftState = async ({ client, draftId, status, ifMatchUpdatedAt = nu
 
   const updatedDraft = result.rows[0];
   const unitResult = await client.query(
-    `SELECT name
-     FROM org_unit
-     WHERE id = $1`,
-    [updatedDraft.unit_id]
+    'SELECT name FROM org_unit WHERE id=$1 UNION ALL SELECT name FROM org_department WHERE id=$2',
+    [updatedDraft.unit_id, updatedDraft.budget_department_id]
   );
 
   return {
@@ -679,9 +633,10 @@ const getReceipt = async (draftId) => {
             d.created_at,
             d.updated_at,
             d.unit_id,
-            u.name AS unit_name
+            COALESCE(dep.name,u.name) AS unit_name
      FROM report_draft d
      LEFT JOIN org_unit u ON u.id = d.unit_id
+     LEFT JOIN org_department dep ON dep.id=d.budget_department_id
      WHERE d.id = $1`,
     [draftId]
   );
@@ -741,7 +696,7 @@ const getReceipt = async (draftId) => {
 
 const getDraftWithAccess = async (draftId, user) => getDraftOrThrow(draftId, user);
 
-router.get('/', requireAuth, requireScope(), async (req, res, next) => {
+router.get('/', requireAuth, requireBudgetScope, async (req, res, next) => {
   try {
     const limit = Math.min(Math.max(Number(req.query.limit) || 20, 1), 100);
     const year = req.query.year ? Number(req.query.year) : null;
@@ -755,6 +710,15 @@ router.get('/', requireAuth, requireScope(), async (req, res, next) => {
         params.push(unitId);
         where.push(`d.unit_id = $${params.length}`);
       }
+    } else if (req.scopeFilter?.budget_department_id) {
+      const owner = req.scopeFilter.budget_department_id;
+      if (unitId || [req.query.department_id, req.query.budget_department_id].some(v => v && v !== owner)) {
+        throw new AppError({ statusCode: 403, code: 'FORBIDDEN', message: '当前账号只能查看获授权的部门汇总预算。' });
+      }
+      params.push(owner);
+      where.push("d.budget_department_id = $1 AND d.unit_id IS NULL AND d.stage = 'BUDGET'"
+        + " AND uj.budget_department_id = $1 AND uj.stage = 'BUDGET' AND uj.year = d.year"
+        + " AND uj.caliber = 'department' AND uj.source_identity IS NOT NULL");
     } else if (Array.isArray(req.scopeFilter?.unit_ids) && req.scopeFilter.unit_ids.length > 0) {
       if (unitId && !req.scopeFilter.unit_ids.some((candidate) => String(candidate) === String(unitId))) {
         throw new AppError({
@@ -802,17 +766,20 @@ router.get('/', requireAuth, requireScope(), async (req, res, next) => {
     const result = await db.query(
       `SELECT d.id,
               d.unit_id,
+              d.budget_department_id,
               d.year,
               d.status,
               d.template_version,
               d.created_at,
               d.updated_at,
               d.upload_id,
-              u.name AS unit_name,
+              COALESCE(dep.name,u.name) AS unit_name,
               uj.caliber,
-              uj.file_name
+              uj.file_name,
+              (uj.source_identity IS NOT NULL) AS verified_budget
        FROM report_draft d
        LEFT JOIN org_unit u ON u.id = d.unit_id
+     LEFT JOIN org_department dep ON dep.id=d.budget_department_id
        LEFT JOIN upload_job uj ON uj.id = d.upload_id
        ${whereClause}
        ORDER BY d.updated_at DESC NULLS LAST, d.id DESC
@@ -829,7 +796,7 @@ router.get('/', requireAuth, requireScope(), async (req, res, next) => {
   }
 });
 
-router.get('/:id', requireAuth, requireScope(), async (req, res, next) => {
+router.get('/:id', requireAuth, requireBudgetScope, async (req, res, next) => {
   try {
     const draft = await getDraftWithAccess(req.params.id, req.user);
 
@@ -865,9 +832,18 @@ router.get('/:id', requireAuth, requireScope(), async (req, res, next) => {
     );
 
     const sanitizedManualInputs = manualInputsResult.rows.map(sanitizeManualInputRow);
+    let budget;
+    if (draft.source_identity) {
+      const { fields, values } = await loadBudgetDraft(draft);
+      const versions = await db.query(`SELECT id,version_no,generated_at,pdf_sha256,excel_sha256,provenance_summary
+        FROM report_version WHERE draft_id=$1 AND is_frozen ORDER BY version_no DESC`, [draft.id]);
+      budget = { fields, labels: CURRENT, facts: values.facts, line_items: values.line_items_reason,
+        previous_sources: await getPriorSources(draft), versions: versions.rows };
+    }
 
     return res.json({
       draft,
+      budget,
       facts_budget: {
         items: factsResult.rows,
         total: Number(countResult.rows[0].total),
@@ -889,6 +865,9 @@ router.delete('/:id', requireAuth, requireScope(), async (req, res, next) => {
   try {
     const draft = await getDraftWithAccess(req.params.id, req.user);
     const ifMatchUpdatedAt = parseIfMatchUpdatedAt(req.query?.if_match_updated_at);
+    if (draft.source_identity) {
+      throw new AppError({ statusCode: 409, code: 'DRAFT_DELETE_FORBIDDEN', message: '已核验原件作为独立记录保存，不覆盖或删除。' });
+    }
     const deletableStatuses = new Set([DRAFT_STATUS.DRAFT, DRAFT_STATUS.VALIDATED]);
 
     if (!deletableStatuses.has(draft.status)) {
@@ -903,7 +882,7 @@ router.delete('/:id', requireAuth, requireScope(), async (req, res, next) => {
     transactionStarted = true;
 
     const params = [draft.id];
-    let where = 'id = $1';
+    let where = "id = $1 AND status IN ('DRAFT','VALIDATED') AND NOT EXISTS (SELECT 1 FROM report_version WHERE draft_id=$1)";
     if (ifMatchUpdatedAt) {
       params.push(ifMatchUpdatedAt);
       where += ` AND date_trunc('milliseconds', updated_at) = date_trunc('milliseconds', $${params.length}::timestamptz)`;
@@ -977,7 +956,7 @@ router.delete('/:id', requireAuth, requireScope(), async (req, res, next) => {
   }
 });
 
-router.get('/:id/receipt', requireAuth, requireScope(), async (req, res, next) => {
+router.get('/:id/receipt', requireAuth, requireBudgetScope, async (req, res, next) => {
   try {
     const draft = await getDraftWithAccess(req.params.id, req.user);
     const receipt = await getReceipt(draft.id);
@@ -990,7 +969,7 @@ router.get('/:id/receipt', requireAuth, requireScope(), async (req, res, next) =
 router.get('/:id/copy-sources', requireAuth, requireScope(), async (req, res, next) => {
   try {
     const draft = await getDraftWithAccess(req.params.id, req.user);
-    const sources = await getCopySourceDrafts({
+    const sources = draft.source_identity ? [] : await getCopySourceDrafts({
       unitId: draft.unit_id,
       year: draft.year,
       excludeDraftId: draft.id
@@ -1006,7 +985,7 @@ router.get('/:id/copy-sources', requireAuth, requireScope(), async (req, res, ne
   }
 });
 
-router.get('/:id/diff-summary', requireAuth, requireScope(), async (req, res, next) => {
+router.get('/:id/diff-summary', requireAuth, requireBudgetScope, async (req, res, next) => {
   try {
     const draft = await getDraftWithAccess(req.params.id, req.user);
     const prevYear = Number(draft.year) - 1;
@@ -1030,6 +1009,7 @@ router.get('/:id/diff-summary', requireAuth, requireScope(), async (req, res, ne
     );
 
     const previousWanyuanMap = await loadPreviousBudgetValuesByKey({
+      draft,
       unitId: draft.unit_id,
       year: draft.year,
       keys
@@ -1080,7 +1060,7 @@ router.get('/:id/diff-summary', requireAuth, requireScope(), async (req, res, ne
   }
 });
 
-router.get('/:id/budget-tables', requireAuth, requireScope(), async (req, res, next) => {
+router.get('/:id/budget-tables', requireAuth, requireBudgetScope, async (req, res, next) => {
   try {
     const draft = await getDraftWithAccess(req.params.id, req.user);
     const payload = await loadDraftBudgetTables(draft);
@@ -1090,7 +1070,10 @@ router.get('/:id/budget-tables', requireAuth, requireScope(), async (req, res, n
       year: payload.year,
       tables: payload.tables.map((table) => ({
         key: table.key,
-        title: table.title.replace('2026', String(draft.year)),
+        title: table.title.replace('2026年部门', draft.year + (draft.caliber === 'unit' ? '年单位' : '年部门')),
+        source_status: table.source_status,
+        source_name: draft.unit_name,
+        source_unit: table.source_unit,
         sheet_name: table.sheet_name,
         status: table.status,
         row_count: table.row_count,
@@ -1103,7 +1086,7 @@ router.get('/:id/budget-tables', requireAuth, requireScope(), async (req, res, n
   }
 });
 
-router.get('/:id/budget-tables/:tableKey', requireAuth, requireScope(), async (req, res, next) => {
+router.get('/:id/budget-tables/:tableKey', requireAuth, requireBudgetScope, async (req, res, next) => {
   try {
     const draft = await getDraftWithAccess(req.params.id, req.user);
     const tableKey = String(req.params.tableKey || '');
@@ -1123,7 +1106,10 @@ router.get('/:id/budget-tables/:tableKey', requireAuth, requireScope(), async (r
       year: payload.year,
       table: {
         key: table.key,
-        title: table.title.replace('2026', String(draft.year)),
+        title: table.title.replace('2026年部门', draft.year + (draft.caliber === 'unit' ? '年单位' : '年部门')),
+        source_status: table.source_status,
+        source_name: draft.unit_name,
+        source_unit: table.source_unit,
         sheet_name: table.sheet_name,
         status: table.status,
         row_count: table.row_count,
@@ -1136,7 +1122,7 @@ router.get('/:id/budget-tables/:tableKey', requireAuth, requireScope(), async (r
   }
 });
 
-router.get('/:id/budget-tables-diagnose', requireAuth, requireScope(), async (req, res, next) => {
+router.get('/:id/budget-tables-diagnose', requireAuth, requireBudgetScope, async (req, res, next) => {
   try {
     const draft = await getDraftWithAccess(req.params.id, req.user);
     const payload = await loadDraftBudgetTables(draft);
@@ -1151,10 +1137,10 @@ router.get('/:id/budget-tables-diagnose', requireAuth, requireScope(), async (re
 
       return {
         key: def.key,
-        title: def.title.replace('2026', String(draft.year)),
+        title: def.title.replace('2026年部门', draft.year + (draft.caliber === 'unit' ? '年单位' : '年部门')),
         status,
         matched_sheet_name: table?.sheet_name || null,
-        expected_sheet_hints: (def.hints || []).map((name) => name.replace('2026', String(draft.year))),
+        expected_sheet_hints: draft.source_identity ? [table.sheet_name] : (def.hints || []).map((name) => name.replace('2026', String(draft.year))),
         candidates
       };
     });
@@ -1171,7 +1157,7 @@ router.get('/:id/budget-tables-diagnose', requireAuth, requireScope(), async (re
         '若工作表命名不一致，可按诊断中的“推荐名称”重命名后重新上传。',
         '若模板版本差异较大，可将当前Excel工作表名称反馈给管理员补充映射规则。'
       ]
-      : ['9张预算表均已识别，无需额外处理。'];
+      : ['9 张预算表均已识别。金额及补录仍需通过提交前校验。'];
 
     return res.json({
       draft_id: draft.id,
@@ -1205,7 +1191,9 @@ router.get('/:id/other-related-auto', requireAuth, requireScope(), async (req, r
       { key: 'operation_fund', label: '机关运行经费', include: ['机关运行经费'], exclude: titleLikeExcludes }
     ];
 
-    const currentValueMap = normalizeThreePublicCurrentValues(
+    const currentValueMap = draft.source_identity
+      ? Object.fromEntries(Object.entries((await loadBudgetDraft(draft)).values.facts).map(([k, v]) => [k, v / 10000]))
+      : normalizeThreePublicCurrentValues(
       extractHistoryFactsFromTableData([
         {
           table_key: 'three_public',
@@ -1215,6 +1203,7 @@ router.get('/:id/other-related-auto', requireAuth, requireScope(), async (req, r
     );
 
     const previousValueMap = await loadPreviousBudgetValuesByKey({
+      draft,
       unitId: draft.unit_id,
       year: draft.year,
       keys: defs.map((def) => def.key)
@@ -1227,7 +1216,7 @@ router.get('/:id/other-related-auto', requireAuth, requireScope(), async (req, r
       const currentFromStructured = Number.isFinite(Number(currentValueMap?.[def.key]))
         ? Number(currentValueMap[def.key])
         : null;
-      const match = currentFromStructured === null ? matchRowByKeywords(rows, def.include, def.exclude) : null;
+      const match = !draft.source_identity && currentFromStructured === null ? matchRowByKeywords(rows, def.include, def.exclude) : null;
       autoValues[def.key] = {
         current: currentFromStructured !== null ? currentFromStructured : (match ? match.current : null),
         previous: match ? match.previous : null,
@@ -1330,12 +1319,12 @@ router.get('/:id/other-related-auto', requireAuth, requireScope(), async (req, r
   }
 });
 
-router.patch('/:id/manual-inputs', requireAuth, requireScope(), async (req, res, next) => {
+router.patch('/:id/manual-inputs', requireAuth, requireBudgetScope, async (req, res, next) => {
   const client = await db.getClient();
   try {
     const draft = await getDraftWithAccess(req.params.id, req.user);
     const inputs = req.body?.inputs;
-    const ifMatchUpdatedAt = parseIfMatchUpdatedAt(req.body?.if_match_updated_at);
+    const ifMatchUpdatedAt = ensureRevision(draft, req.body);
 
     if (!Array.isArray(inputs)) {
       throw new AppError({
@@ -1347,6 +1336,7 @@ router.patch('/:id/manual-inputs', requireAuth, requireScope(), async (req, res,
 
     await client.query('BEGIN');
 
+    if (draft.source_identity) checkInputs(draft, inputs);
     for (const input of inputs) {
       const { key, value_text, value_numeric } = input;
 
@@ -1513,9 +1503,10 @@ router.post('/:id/copy-previous', requireAuth, requireScope(), async (req, res, 
   const client = await db.getClient();
   try {
     const draft = await getDraftWithAccess(req.params.id, req.user);
-    const ifMatchUpdatedAt = parseIfMatchUpdatedAt(req.body?.if_match_updated_at);
+    const ifMatchUpdatedAt = ensureRevision(draft, req.body);
     const sourceDraftId = req.body?.source_draft_id ? String(req.body.source_draft_id) : null;
 
+    if (draft.source_identity) throw new AppError({ statusCode: 409, code: 'PRIOR_REVIEW_REQUIRED', message: '禁止自动复制上期说明，请逐项核实本年资料。' });
     const sourceCandidates = await getCopySourceDrafts({
       unitId: draft.unit_id,
       year: draft.year,
@@ -1617,11 +1608,11 @@ router.post('/:id/copy-previous', requireAuth, requireScope(), async (req, res, 
   }
 });
 
-router.post('/:id/validate', requireAuth, requireScope(), async (req, res, next) => {
+router.post('/:id/validate', requireAuth, requireBudgetScope, async (req, res, next) => {
   const client = await db.getClient();
   try {
     const draft = await getDraftWithAccess(req.params.id, req.user);
-    const ifMatchUpdatedAt = parseIfMatchUpdatedAt(req.body?.if_match_updated_at);
+    const ifMatchUpdatedAt = ensureRevision(draft, req.body);
 
     const result = await runValidation(draft.id, { user: req.user });
     const nextStatus = result.fatal_count > 0 ? DRAFT_STATUS.DRAFT : DRAFT_STATUS.VALIDATED;
@@ -1661,11 +1652,11 @@ router.post('/:id/validate', requireAuth, requireScope(), async (req, res, next)
   }
 });
 
-router.post('/:id/submit', requireAuth, requireScope(), async (req, res, next) => {
+router.post('/:id/submit', requireAuth, requireBudgetScope, async (req, res, next) => {
   const client = await db.getClient();
   try {
     const draft = await getDraftWithAccess(req.params.id, req.user);
-    const ifMatchUpdatedAt = parseIfMatchUpdatedAt(req.body?.if_match_updated_at);
+    const ifMatchUpdatedAt = ensureRevision(draft, req.body);
 
     if (draft.status !== DRAFT_STATUS.VALIDATED && draft.status !== DRAFT_STATUS.SUBMITTED) {
       throw new AppError({
@@ -1810,11 +1801,11 @@ router.get('/:id/suggestions', requireAuth, requireScope(), async (req, res, nex
   }
 });
 
-router.get('/:id/line-items', requireAuth, requireScope(), async (req, res, next) => {
+router.get('/:id/line-items', requireAuth, requireBudgetScope, async (req, res, next) => {
   try {
     const draft = await getDraftWithAccess(req.params.id, req.user);
     const threshold = await fetchReasonThreshold();
-    const items = await getLineItems({
+    const items = draft.source_identity ? (await loadBudgetDraft(draft)).values.line_items_reason : await getLineItems({
       draftId: draft.id,
       uploadId: draft.upload_id,
       threshold,
@@ -1833,12 +1824,12 @@ router.get('/:id/line-items', requireAuth, requireScope(), async (req, res, next
   }
 });
 
-router.patch('/:id/line-items', requireAuth, requireScope(), async (req, res, next) => {
+router.patch('/:id/line-items', requireAuth, requireBudgetScope, async (req, res, next) => {
   const client = await db.getClient();
   try {
     const draft = await getDraftWithAccess(req.params.id, req.user);
     const payloadItems = req.body?.items;
-    const ifMatchUpdatedAt = parseIfMatchUpdatedAt(req.body?.if_match_updated_at);
+    const ifMatchUpdatedAt = ensureRevision(draft, req.body);
 
     if (!Array.isArray(payloadItems)) {
       throw new AppError({
@@ -1848,7 +1839,12 @@ router.patch('/:id/line-items', requireAuth, requireScope(), async (req, res, ne
       });
     }
 
+    const currentKeys = draft.source_identity
+      ? new Set((await loadBudgetDraft(draft)).values.line_items_reason.map(i => i.item_key)) : null;
     const normalizedItems = payloadItems.map((item) => {
+      if (currentKeys && (!currentKeys.has(item?.item_key) || (item.reason_text != null && typeof item.reason_text !== 'string'))) {
+        throw new AppError({ statusCode: 400, code: 'LINE_ITEM_KEY_INVALID', message: '请填写本原件列出的科目用途。' });
+      }
       const itemKey = item?.item_key;
       const isDynamicKey = typeof itemKey === 'string' && itemKey.startsWith('line_item_');
       if (!itemKey || typeof itemKey !== 'string' || (!LINE_ITEM_KEY_SET.has(itemKey) && !isDynamicKey)) {
@@ -1925,7 +1921,7 @@ router.patch('/:id/line-items', requireAuth, requireScope(), async (req, res, ne
     await client.query('COMMIT');
 
     const threshold = await fetchReasonThreshold();
-    const items = await getLineItems({
+    const items = draft.source_identity ? (await loadBudgetDraft(draft)).values.line_items_reason : await getLineItems({
       draftId: draft.id,
       uploadId: draft.upload_id,
       threshold,
@@ -1948,7 +1944,7 @@ router.patch('/:id/line-items', requireAuth, requireScope(), async (req, res, ne
   }
 });
 
-router.get('/:id/issues', requireAuth, requireScope(), async (req, res, next) => {
+router.get('/:id/issues', requireAuth, requireBudgetScope, async (req, res, next) => {
   try {
     const draft = await getDraftWithAccess(req.params.id, req.user);
     const level = req.query.level || null;
@@ -1963,171 +1959,76 @@ router.get('/:id/issues', requireAuth, requireScope(), async (req, res, next) =>
   }
 });
 
-router.post('/:id/preview', requireAuth, requireScope(), async (req, res, next) => {
-  const client = await db.getClient();
+router.post('/:id/preview', requireAuth, requireBudgetScope, async (req, res, next) => {
   try {
     const draft = await getDraftWithAccess(req.params.id, req.user);
-
-    const validationResult = await runValidation(draft.id, { user: req.user });
-    const issues = validationResult.issues;
-
-    const fatalIssues = issues.filter((issue) => issue.level === 'FATAL');
-    if (fatalIssues.length > 0) {
-      return res.status(400).json({
-        code: 'FATAL_VALIDATION',
-        message: 'Fatal validation issues prevent report preview generation',
-        fatal_count: fatalIssues.length,
-        issues
-      });
+    ensureRevision(draft, req.body);
+    const validation = await runValidation(draft.id, { user: req.user });
+    if (validation.fatal_count) return res.status(400).json({ ...validation, code: 'FATAL_VALIDATION', message: validation.issues[0].message });
+    if (draft.status !== DRAFT_STATUS.SUBMITTED) {
+      throw new AppError({ statusCode: 409, code: 'DRAFT_NOT_SUBMITTED', message: '请保存、校验并提交当前版本，再生成预览。' });
     }
-
-    const previewResult = await generateReportPreview({
-      draftId: draft.id,
-      userId: req.user.id
-    });
-
-    await client.query('BEGIN');
-    await appendAuditLog({
-      client,
-      req,
-      userId: req.user.id,
-      action: 'REPORT_PREVIEW_GENERATED',
-      entityId: draft.id,
-      meta: {
-        page_count: previewResult.preflight.pageCount,
-        blank_pages: previewResult.preflight.blankPages.length
-      }
-    });
-    await client.query('COMMIT');
-
+    const preview = await generateReportPreview({ draft, userId: req.user.id });
+    const { pageCount, blankPages } = preview.preflight;
+    await appendAuditLog({ client: db, req, userId: req.user.id, action: 'REPORT_PREVIEW_GENERATED',
+      entityId: draft.id, meta: { page_count: pageCount, preview_id: preview.previewId, snapshot_hash: preview.snapshotHash } });
     return res.status(201).json({
-      draft_id: draft.id,
-      preview_ready: true,
-      preview_download_url: `/api/drafts/${draft.id}/preview/pdf`,
-      preflight: {
-        page_count: previewResult.preflight.pageCount,
-        blank_pages: previewResult.preflight.blankPages
-      }
+      draft_id: draft.id, preview_id: preview.previewId, preview_ready: true,
+      preview_download_url: '/api/drafts/' + draft.id + '/preview/pdf?preview_id=' + preview.previewId,
+      source_sha256: draft.file_hash, template_sha256: preview.templateSha, snapshot_sha256: preview.snapshotHash,
+      pdf_sha256: preview.pdfSha, excel_sha256: preview.excelSha,
+      preflight: { page_count: pageCount, blank_pages: blankPages }
     });
-  } catch (error) {
-    await client.query('ROLLBACK');
-    return next(error);
-  } finally {
-    client.release();
-  }
+  } catch (err) { return next(err); }
 });
 
-router.get('/:id/preview/pdf', requireAuth, requireScope(), async (req, res, next) => {
+router.get('/:id/preview/:format(pdf|excel)', requireAuth, requireBudgetScope, async (req, res, next) => {
   try {
     const draft = await getDraftWithAccess(req.params.id, req.user);
-    const previewPdfPath = getPreviewPdfPath({
-      draftId: draft.id,
-      userId: req.user.id
-    });
-    return await sendFileOr404(res, previewPdfPath, 'application/pdf', `draft_${draft.id}_preview.pdf`);
-  } catch (error) {
-    return next(error);
-  }
+    const { pdf, excel } = await readPreview({ draft, userId: req.user.id, previewId: req.query.preview_id });
+    const isPdf = req.params.format === 'pdf';
+    res.set('Cache-Control', 'private, no-store');
+    res.attachment('draft_' + draft.id + '_preview.' + (isPdf ? 'pdf' : 'xlsx'));
+    return res.send(isPdf ? pdf : excel);
+  } catch (err) { return next(err); }
 });
 
-router.get('/:id/preview/excel', requireAuth, requireScope(), async (req, res, next) => {
+router.post('/:id/generate', requireAuth, requireBudgetScope, async (req, res, next) => {
+  let client;
   try {
     const draft = await getDraftWithAccess(req.params.id, req.user);
-    const previewExcelPath = getPreviewExcelPath({
-      draftId: draft.id,
-      userId: req.user.id
-    });
-    return await sendFileOr404(
-      res,
-      previewExcelPath,
-      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      `draft_${draft.id}_preview.xlsx`
-    );
-  } catch (error) {
-    return next(error);
-  }
-});
-
-router.post('/:id/generate', requireAuth, requireScope(), async (req, res, next) => {
-  const client = await db.getClient();
-  try {
-    const draft = await getDraftWithAccess(req.params.id, req.user);
-    const ifMatchUpdatedAt = parseIfMatchUpdatedAt(req.body?.if_match_updated_at);
-
-    if (draft.status !== DRAFT_STATUS.SUBMITTED && draft.status !== DRAFT_STATUS.GENERATED) {
-      throw new AppError({
-        statusCode: 409,
-        code: 'DRAFT_NOT_SUBMITTED',
-        message: `Draft must be SUBMITTED before generate, current status: ${draft.status}`
-      });
+    if (draft.status !== DRAFT_STATUS.SUBMITTED) {
+      throw new AppError({ statusCode: 409, code: 'DRAFT_NOT_SUBMITTED', message: '请先校验、提交并预览。' });
     }
-
-    const validationResult = await runValidation(draft.id, { user: req.user });
-    const issues = validationResult.issues;
-
-    const fatalIssues = issues.filter((issue) => issue.level === 'FATAL');
-    if (fatalIssues.length > 0) {
-      return res.status(400).json({
-        code: 'FATAL_VALIDATION',
-        message: 'Fatal validation issues prevent report generation',
-        fatal_count: fatalIssues.length,
-        issues
-      });
+    const ifMatchUpdatedAt = ensureRevision(draft, req.body);
+    // A manually marked SUBMITTED draft is not evidence that validation passed.
+    // Preserve the explicit FATAL response for legacy and verified drafts alike.
+    const validation = await runValidation(draft.id, { user: req.user });
+    if (validation.fatal_count) return res.status(400).json({ ...validation, code: 'FATAL_VALIDATION', message: validation.issues[0].message });
+    if (!draft.source_identity) {
+      throw new AppError({ statusCode: 409, code: 'SOURCE_VERIFICATION_REQUIRED', message: '旧草稿须先重新导入预算主表。' });
     }
-
-    const hasPreview = await previewExistsForDraft({
-      draftId: draft.id,
-      userId: req.user.id
-    });
-    if (!hasPreview) {
-      throw new AppError({
-        statusCode: 409,
-        code: 'PREVIEW_REQUIRED',
-        message: 'Please generate and review preview PDF before publishing final report.'
-      });
+    if (req.body?.confirm !== true || !req.body?.preview_id) {
+      throw new AppError({ statusCode: 409, code: 'PREVIEW_REQUIRED', message: '请核对当前预览，并明确确认生成正式文件。' });
     }
-
-    const result = await generateReportVersion({
-      draftId: draft.id,
-      userId: req.user.id
-    });
-
+    client = await db.getClient();
     await client.query('BEGIN');
-
-    const updatedDraft = await updateDraftState({
-      client,
-      draftId: draft.id,
-      status: DRAFT_STATUS.GENERATED,
-      ifMatchUpdatedAt
-    });
-
-    await appendAuditLog({
-      client,
-      req,
-      userId: req.user.id,
-      action: 'REPORT_GENERATED',
-      entityId: draft.id,
-      meta: {
-        report_version_id: result.reportVersionId
-      }
-    });
-
+    const lock = await client.query(`SELECT id FROM report_draft WHERE id=$1 AND status='SUBMITTED'
+      AND date_trunc('milliseconds',updated_at)=$2::timestamptz FOR UPDATE`, [draft.id, ifMatchUpdatedAt]);
+    if (!lock.rowCount) await throwStaleOrNotFound(client, draft.id);
+    const result = await generateReportVersion({ draft, userId: req.user.id, previewId: req.body.preview_id }, client);
+    const updatedDraft = await updateDraftState({ client, draftId: draft.id, status: DRAFT_STATUS.GENERATED, ifMatchUpdatedAt });
+    await appendAuditLog({ client, req, userId: req.user.id, action: 'REPORT_GENERATED', entityId: draft.id,
+      meta: { report_version_id: result.reportVersionId, preview_id: req.body.preview_id, snapshot_hash: result.draftSnapshotHash } });
     await client.query('COMMIT');
-
-    const receipt = await getReceipt(draft.id);
-
-    return res.status(201).json({
-      report_version_id: result.reportVersionId,
-      draft: updatedDraft,
-      receipt
-    });
-  } catch (error) {
-    await client.query('ROLLBACK');
-    return next(error);
+    return res.status(201).json({ report_version_id: result.reportVersionId, draft: updatedDraft,
+      receipt: await getReceipt(draft.id), provenance: result });
+  } catch (err) {
+    if (client) await client.query('ROLLBACK').catch(() => {});
+    return next(err);
   } finally {
-    client.release();
+    client?.release();
   }
 });
 
 module.exports = router;
-

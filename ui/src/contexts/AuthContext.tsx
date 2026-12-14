@@ -8,6 +8,7 @@ interface User {
   roles?: string[];
   unit_id?: string | number;
   department_id?: string | number;
+  budget_department_id?: string | null;
   managed_unit_ids?: string[];
   can_create_budget?: boolean;
   can_create_final?: boolean;
@@ -45,6 +46,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       const response = await apiClient.login(username, password);
       const { token: newToken, user: newUser } = response;
 
+      apiClient.clearSessionCache();
       localStorage.setItem('auth_token', newToken);
       localStorage.setItem('user', JSON.stringify(newUser));
 
@@ -57,6 +59,7 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
   };
 
   const logout = () => {
+    apiClient.clearSessionCache();
     localStorage.removeItem('auth_token');
     localStorage.removeItem('user');
     setToken(null);

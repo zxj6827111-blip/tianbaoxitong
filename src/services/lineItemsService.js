@@ -1,4 +1,5 @@
 ﻿const db = require('../db');
+const { loadSharedBudgetSnapshot } = require('./sharedBudgetCompatService');
 
 const DEFAULT_REASON_THRESHOLD = 0.1;
 const PAGE_MARKER_REGEX = /--\s*\d+\s*of\s*\d+\s*--/g;
@@ -28,6 +29,146 @@ const LINE_ITEM_DEFINITIONS = [
 ];
 
 const LINE_ITEM_KEY_SET = new Set(LINE_ITEM_DEFINITIONS.map((item) => item.item_key));
+const SHARED_FISCAL_TABLE_KEYS = new Set(['general_budget', 'gov_fund_budget', 'capital_budget']);
+
+const buildSharedNameMaps = (rows) => {
+  const classNameMap = new Map();
+  const typeNameMap = new Map();
+
+  (Array.isArray(rows) ? rows : []).forEach((row) => {
+    const classCode = String(row?.class_code || '').trim();
+    const typeCode = String(row?.type_code || '').trim();
+    const itemCode = String(row?.item_code || '').trim();
+    const itemName = String(row?.item_name || '').trim();
+    if (!itemName) return;
+
+    if (classCode && !typeCode && !itemCode && !classNameMap.has(classCode)) {
+      classNameMap.set(classCode, itemName);
+      return;
+    }
+
+    if (typeCode && !itemCode && !typeNameMap.has(typeCode)) {
+      typeNameMap.set(typeCode, itemName);
+    }
+  });
+
+  return { classNameMap, typeNameMap };
+};
+
+const resolveSharedAmount = (values) => {
+  const resolved = values && typeof values === 'object' ? values : {};
+  const total = toFiniteNumber(resolved.total)
+    ?? toFiniteNumber(resolved.total_actual)
+    ?? toFiniteNumber(resolved.budget)
+    ?? toFiniteNumber(resolved.actual)
+    ?? toFiniteNumber(resolved.amount);
+
+  if (total !== null) {
+    return total;
+  }
+
+  const basic = toFiniteNumber(resolved.basic) ?? toFiniteNumber(resolved.basic_actual);
+  const project = toFiniteNumber(resolved.project) ?? toFiniteNumber(resolved.project_actual);
+  if (basic !== null || project !== null) {
+    return (basic || 0) + (project || 0);
+  }
+
+  return null;
+};
+
+const buildSharedDynamicItemMap = (rows, classNameMap, typeNameMap) => {
+  const itemMap = new Map();
+
+  (Array.isArray(rows) ? rows : []).forEach((row) => {
+    const tableKey = String(row?.table_key || '').trim();
+    const code = String(row?.item_code || '').trim();
+    const itemName = String(row?.item_name || '').trim();
+    if (!SHARED_FISCAL_TABLE_KEYS.has(tableKey) || !code || code.length < 7 || !itemName) {
+      return;
+    }
+
+    const classCode = String(row?.class_code || code.slice(0, 3)).trim();
+    const typeCode = String(row?.type_code || code.slice(0, 5)).trim();
+    const className = String(classNameMap.get(classCode) || '').trim();
+    const typeName = String(typeNameMap.get(typeCode) || '').trim();
+    const amountYuan = resolveSharedAmount(row?.values_json);
+    const existing = itemMap.get(code);
+
+    if (!existing) {
+      itemMap.set(code, {
+        code,
+        name: itemName,
+        class_name: className,
+        type_name: typeName,
+        label: buildLineItemLabel({ itemName, className, typeName }),
+        item_key: `line_item_${code}`,
+        amount_yuan: amountYuan
+      });
+      return;
+    }
+
+    if (!existing.name && itemName) existing.name = itemName;
+    if (!existing.class_name && className) existing.class_name = className;
+    if (!existing.type_name && typeName) existing.type_name = typeName;
+    if (!existing.label && itemName) {
+      existing.label = buildLineItemLabel({
+        itemName: existing.name || itemName,
+        className: existing.class_name || className,
+        typeName: existing.type_name || typeName
+      });
+    }
+    if (amountYuan !== null) {
+      existing.amount_yuan = (existing.amount_yuan || 0) + amountYuan;
+    }
+  });
+
+  return itemMap;
+};
+
+const deriveSharedStaticFacts = (rows) => {
+  let personnel = 0;
+  let publicAmount = 0;
+  let project = 0;
+  let hasPersonnel = false;
+  let hasPublic = false;
+  let hasProject = false;
+
+  (Array.isArray(rows) ? rows : []).forEach((row) => {
+    const code = String(row?.item_code || '').trim();
+    if (!code || code.length < 7) {
+      return;
+    }
+
+    const values = row?.values_json && typeof row.values_json === 'object' ? row.values_json : {};
+    if (String(row?.table_key || '').trim() === 'basic_expenditure') {
+      const personnelValue = toFiniteNumber(values.personnel) ?? toFiniteNumber(values.personnel_actual);
+      const publicValue = toFiniteNumber(values.public) ?? toFiniteNumber(values.public_actual);
+      if (personnelValue !== null) {
+        personnel += personnelValue;
+        hasPersonnel = true;
+      }
+      if (publicValue !== null) {
+        publicAmount += publicValue;
+        hasPublic = true;
+      }
+      return;
+    }
+
+    if (SHARED_FISCAL_TABLE_KEYS.has(String(row?.table_key || '').trim())) {
+      const projectValue = toFiniteNumber(values.project) ?? toFiniteNumber(values.project_actual);
+      if (projectValue !== null) {
+        project += projectValue;
+        hasProject = true;
+      }
+    }
+  });
+
+  return {
+    fiscal_grant_expenditure_personnel: hasPersonnel ? personnel : null,
+    fiscal_grant_expenditure_public: hasPublic ? publicAmount : null,
+    fiscal_grant_expenditure_project: hasProject ? project : null
+  };
+};
 
 const normalizeLine = (line) => line.replace(/\s+/g, ' ').trim();
 const normalizeForMatch = (value) => String(value || '')
@@ -342,7 +483,7 @@ const matchReasonLinesToItems = (lines, items) => {
   return matched;
 };
 
-const FISCAL_REASON_REF_TABLE_KEYS = new Set(['general_budget', 'gov_fund_budget', 'capital_budget']);
+const FISCAL_REASON_REF_TABLE_KEYS = SHARED_FISCAL_TABLE_KEYS;
 const FISCAL_REASON_SENTENCE_END_REGEX = /[。；;!?？！]$/;
 const FISCAL_REASON_SECTION_BREAK_KEYWORDS = [
   '名词解释',
@@ -506,8 +647,8 @@ const collectFiscalReasonClassAndTypeNames = (rows) => {
       return;
     }
 
-    if (classCode && typeCode && !itemCode && !typeNameMap.has(`${classCode}-${typeCode}`)) {
-      typeNameMap.set(`${classCode}-${typeCode}`, itemName);
+    if (typeCode && !itemCode && !typeNameMap.has(typeCode)) {
+      typeNameMap.set(typeCode, itemName);
     }
   });
 
@@ -532,7 +673,7 @@ const buildFiscalReasonLineItemReferences = (rows) => {
     if (isIgnoredFiscalReasonLine(itemName)) return;
 
     const className = String(classNameMap.get(classCode) || '').trim();
-    const typeName = String(typeNameMap.get(`${classCode}-${typeCode}`) || '').trim();
+    const typeName = String(typeNameMap.get(typeCode) || '').trim();
     if (!className && !typeName) return;
 
     const normalizedClass = normalizeFiscalReasonText(className);
@@ -552,7 +693,7 @@ const buildFiscalReasonLineItemReferences = (rows) => {
       classCode: normalizedClassCode,
       typeCode: normalizedTypeCode,
       itemCode: normalizedItemCode,
-      combinedCode: `${normalizedClassCode}${normalizedTypeCode}${normalizedItemCode}`,
+      combinedCode: normalizedItemCode,
       className,
       typeName,
       itemName,
@@ -964,30 +1105,47 @@ const buildStructuredFiscalReasonLines = (items) => {
     .filter(Boolean);
 };
 
-const fetchPreviousLineItemReasons = async ({ unitId, year }) => {
+const fetchPreviousLineItemReasons = async ({ unitId, year, stage = 'BUDGET' }) => {
   if (!unitId || !year) return new Map();
   const prevYear = Number(year) - 1;
   if (!Number.isInteger(prevYear) || prevYear <= 0) return new Map();
+  const normalizedStage = String(stage || '').toUpperCase() === 'FINAL' ? 'FINAL' : 'BUDGET';
+  const fallbackStage = normalizedStage === 'FINAL' ? 'BUDGET' : 'FINAL';
 
   const result = await db.query(
     `SELECT li.item_key, li.reason_text
      FROM line_items_reason li
      JOIN report_draft d ON d.id = li.draft_id
      WHERE d.unit_id = $1 AND d.year = $2
-       AND li.reason_text IS NOT NULL AND li.reason_text <> ''`,
-    [unitId, prevYear]
+       AND d.stage = ANY($3)
+       AND li.reason_text IS NOT NULL AND li.reason_text <> ''
+     ORDER BY
+       CASE d.stage
+         WHEN $4 THEN 0
+         WHEN $5 THEN 1
+         ELSE 2
+       END,
+       li.updated_at DESC`,
+    [unitId, prevYear, [normalizedStage, fallbackStage], normalizedStage, fallbackStage]
   );
 
-  return new Map(result.rows.map((row) => [row.item_key, row.reason_text]));
+  const mapped = new Map();
+  result.rows.forEach((row) => {
+    if (!mapped.has(row.item_key)) {
+      mapped.set(row.item_key, row.reason_text);
+    }
+  });
+  return mapped;
 };
 
-const fetchPreviousReasonsFromPdf = async ({ departmentId, unitId, year, items }) => {
+const fetchPreviousReasonsFromPdf = async ({ departmentId, unitId, year, items, previousSnapshot = null, reportType = 'BUDGET' }) => {
   if (!departmentId || !unitId || !year || !items || items.length === 0) {
     return new Map();
   }
 
   const prevYear = Number(year) - 1;
   if (!Number.isInteger(prevYear) || prevYear <= 0) return new Map();
+  const normalizedReportType = String(reportType || '').toUpperCase() === 'FINAL' ? 'FINAL' : 'BUDGET';
 
   // Prefer the structured EXPLANATION_FISCAL_DETAIL sub-section (more precise)
   const fiscalDetailResult = await db.query(
@@ -995,10 +1153,10 @@ const fetchPreviousReasonsFromPdf = async ({ departmentId, unitId, year, items }
      FROM org_dept_text_content
      WHERE department_id = $1
        AND year = $2
-       AND report_type = 'BUDGET'
+       AND report_type = $3
        AND category = 'EXPLANATION_FISCAL_DETAIL'
-       AND unit_id = $3`,
-    [departmentId, prevYear, unitId]
+       AND unit_id = $4`,
+    [departmentId, prevYear, normalizedReportType, unitId]
   );
 
   // Fall back to the full EXPLANATION section
@@ -1008,10 +1166,10 @@ const fetchPreviousReasonsFromPdf = async ({ departmentId, unitId, year, items }
        FROM org_dept_text_content
        WHERE department_id = $1
          AND year = $2
-         AND report_type = 'BUDGET'
+         AND report_type = $3
          AND category = 'EXPLANATION'
-         AND unit_id = $3`,
-      [departmentId, prevYear, unitId]
+         AND unit_id = $4`,
+      [departmentId, prevYear, normalizedReportType, unitId]
     )
     : { rowCount: 0, rows: [] };
 
@@ -1022,10 +1180,10 @@ const fetchPreviousReasonsFromPdf = async ({ departmentId, unitId, year, items }
        FROM org_dept_text_content
        WHERE department_id = $1
          AND year = $2
-         AND report_type = 'BUDGET'
+         AND report_type = $3
          AND category = 'RAW'
-         AND unit_id = $3`,
-      [departmentId, prevYear, unitId]
+         AND unit_id = $4`,
+      [departmentId, prevYear, normalizedReportType, unitId]
     )
     : { rowCount: 0, rows: [] };
 
@@ -1034,20 +1192,13 @@ const fetchPreviousReasonsFromPdf = async ({ departmentId, unitId, year, items }
     || rawResult.rows[0]?.content_text;
   if (!sourceText) return new Map();
 
-  const prevLineItemResult = await db.query(
-    `SELECT li.table_key, li.class_code, li.type_code, li.item_code, li.item_name
-     FROM org_dept_line_items li
-     JOIN org_dept_annual_report ar ON ar.id = li.report_id
-     WHERE ar.department_id = $1
-       AND ar.unit_id = $2
-       AND ar.year = $3
-       AND ar.report_type = 'BUDGET'
-       AND li.table_key = ANY($4)
-     ORDER BY li.table_key, li.row_index`,
-    [departmentId, unitId, prevYear, ['general_budget', 'gov_fund_budget', 'capital_budget']]
-  );
+  const resolvedPreviousSnapshot = previousSnapshot || await loadSharedBudgetSnapshot({
+    unitId,
+    year: prevYear,
+    reportType: normalizedReportType
+  });
 
-  const lineItemRefs = buildFiscalReasonLineItemReferences(prevLineItemResult.rows || []);
+  const lineItemRefs = buildFiscalReasonLineItemReferences(resolvedPreviousSnapshot?.lineItems || []);
   const structuredItems = parseStructuredFiscalReasonItems(sourceText, { lineItemRefs });
   const structuredLines = buildStructuredFiscalReasonLines(structuredItems);
   const structuredMatched = matchReasonLinesToItems(structuredLines, items);
@@ -1086,10 +1237,12 @@ const fetchReasonThreshold = async () => {
 
 const getLineItemDefinition = (itemKey) => LINE_ITEM_DEFINITIONS.find((item) => item.item_key === itemKey);
 
-const getLineItems = async ({ draftId, uploadId, threshold, unitId, year }) => {
+const getLineItems = async ({ draftId, uploadId, threshold, unitId, year, stage = 'BUDGET' }) => {
   const resolvedThreshold = threshold === undefined || threshold === null
     ? DEFAULT_REASON_THRESHOLD
     : resolveReasonThreshold(threshold);
+  const normalizedStage = String(stage || '').toUpperCase() === 'FINAL' ? 'FINAL' : 'BUDGET';
+  const fallbackStage = normalizedStage === 'FINAL' ? 'BUDGET' : 'FINAL';
 
   let departmentId = null;
   if (unitId) {
@@ -1101,6 +1254,15 @@ const getLineItems = async ({ draftId, uploadId, threshold, unitId, year }) => {
     );
     departmentId = deptResult.rows[0]?.department_id || null;
   }
+
+  const parsedYear = Number(year);
+  const prevYear = Number.isInteger(parsedYear) ? parsedYear - 1 : null;
+  const currentSharedSnapshot = unitId && Number.isInteger(parsedYear) && parsedYear > 0
+    ? await loadSharedBudgetSnapshot({ unitId, year: parsedYear, reportType: normalizedStage })
+    : null;
+  const previousSharedSnapshot = unitId && Number.isInteger(prevYear) && prevYear > 0
+    ? await loadSharedBudgetSnapshot({ unitId, year: prevYear, reportType: normalizedStage })
+    : null;
 
   const inputsResult = await db.query(
     `SELECT key, value_text
@@ -1115,6 +1277,20 @@ const getLineItems = async ({ draftId, uploadId, threshold, unitId, year }) => {
   const classNameMap = new Map();
   const typeNameMap = new Map();
   const lineItemRows = [];
+  const currentSharedNameMaps = buildSharedNameMaps(currentSharedSnapshot?.lineItems || []);
+  const previousSharedNameMaps = buildSharedNameMaps(previousSharedSnapshot?.lineItems || []);
+  const currentSharedDynamicItemMap = buildSharedDynamicItemMap(
+    currentSharedSnapshot?.lineItems || [],
+    currentSharedNameMaps.classNameMap,
+    currentSharedNameMaps.typeNameMap
+  );
+  const previousSharedDynamicItemMap = buildSharedDynamicItemMap(
+    previousSharedSnapshot?.lineItems || [],
+    previousSharedNameMaps.classNameMap,
+    previousSharedNameMaps.typeNameMap
+  );
+  const currentSharedStaticFacts = deriveSharedStaticFacts(currentSharedSnapshot?.lineItems || []);
+  const previousSharedStaticFacts = deriveSharedStaticFacts(previousSharedSnapshot?.lineItems || []);
 
   inputsResult.rows.forEach((row) => {
     if (row.key.startsWith('name_class_')) {
@@ -1128,87 +1304,55 @@ const getLineItems = async ({ draftId, uploadId, threshold, unitId, year }) => {
     }
   });
 
-  const prevLineItemMap = new Map();
-  const prevClassNameMap = new Map();
-  const prevTypeNameMap = new Map();
-
-  if (departmentId && year) {
-    const prevYear = Number(year) - 1;
-    if (Number.isInteger(prevYear) && prevYear > 0) {
-      const prevItemsResult = await db.query(
-        `SELECT li.class_code, li.type_code, li.item_code, li.item_name, li.values_json
-         FROM org_dept_line_items li
-         JOIN org_dept_annual_report ar ON ar.id = li.report_id
-         WHERE ar.department_id = $1
-           AND ar.unit_id = $2
-           AND ar.year = $3
-           AND ar.report_type = 'BUDGET'
-           AND li.table_key = ANY($4)`,
-        [departmentId, unitId, prevYear, ['general_budget', 'gov_fund_budget', 'capital_budget']]
-      );
-
-      prevItemsResult.rows.forEach((row) => {
-        const classCode = row.class_code ? String(row.class_code).trim() : '';
-        const typeCode = row.type_code ? String(row.type_code).trim() : '';
-        const itemCode = row.item_code ? String(row.item_code).trim() : '';
-        const name = row.item_name ? String(row.item_name).trim() : '';
-        let values = row.values_json || {};
-        if (typeof values === 'string') {
-          try {
-            values = JSON.parse(values);
-          } catch (error) {
-            values = {};
-          }
-        }
-
-        if (classCode && !typeCode && !itemCode && name && !prevClassNameMap.has(classCode)) {
-          prevClassNameMap.set(classCode, name);
-          return;
-        }
-
-        if (classCode && typeCode && !itemCode && name && !prevTypeNameMap.has(`${classCode}${typeCode}`)) {
-          prevTypeNameMap.set(`${classCode}${typeCode}`, name);
-          return;
-        }
-
-        if (!itemCode) return;
-
-        const code = `${classCode}${typeCode}${itemCode}`;
-        if (!/^\d+$/.test(code)) return;
-
-        const total = values.total ?? null;
-        const basic = values.basic ?? 0;
-        const project = values.project ?? 0;
-        const totalValue = Number(total);
-        const amount = Number.isFinite(totalValue)
-          ? totalValue
-          : Number(basic) + Number(project);
-
-        if (Number.isFinite(amount)) {
-          prevLineItemMap.set(code, amount);
-        }
-      });
-    }
-  }
-
-  const dynamicItems = lineItemRows.map((row) => {
+  const dynamicItemMap = new Map();
+  lineItemRows.forEach((row) => {
     const code = row.key.replace('name_line_item_', '');
     const classCode = code.slice(0, 3);
     const typeCode = code.length >= 5 ? code.slice(0, 5) : '';
     const itemName = row.value_text;
-    const className = classNameMap.get(classCode) || prevClassNameMap.get(classCode) || '';
+    const className = classNameMap.get(classCode)
+      || currentSharedNameMaps.classNameMap.get(classCode)
+      || previousSharedNameMaps.classNameMap.get(classCode)
+      || '';
     const typeName = typeCode
-      ? (typeNameMap.get(typeCode) || prevTypeNameMap.get(typeCode) || '')
+      ? (typeNameMap.get(typeCode)
+        || currentSharedNameMaps.typeNameMap.get(typeCode)
+        || previousSharedNameMaps.typeNameMap.get(typeCode)
+        || '')
       : '';
-    return {
+    dynamicItemMap.set(code, {
       code,
       name: itemName,
       class_name: className,
       type_name: typeName,
       label: buildLineItemLabel({ itemName, className, typeName }),
       item_key: `line_item_${code}`
-    };
-  }).filter((item) => item.code.length >= 7);
+    });
+  });
+
+  currentSharedDynamicItemMap.forEach((item, code) => {
+    const existing = dynamicItemMap.get(code);
+    if (!existing) {
+      dynamicItemMap.set(code, { ...item });
+      return;
+    }
+
+    if (!existing.name && item.name) existing.name = item.name;
+    if (!existing.class_name && item.class_name) existing.class_name = item.class_name;
+    if (!existing.type_name && item.type_name) existing.type_name = item.type_name;
+    if (!existing.label) {
+      existing.label = item.label || buildLineItemLabel({
+        itemName: existing.name,
+        className: existing.class_name,
+        typeName: existing.type_name
+      });
+    }
+    if (existing.amount_yuan === null || existing.amount_yuan === undefined) {
+      existing.amount_yuan = item.amount_yuan;
+    }
+  });
+
+  const dynamicItems = Array.from(dynamicItemMap.values()).filter((item) => item.code.length >= 7);
 
   const dynamicFactKeys = dynamicItems.map((item) => `amount_${item.item_key}`);
   const staticCurrentKeys = LINE_ITEM_DEFINITIONS.map((item) => item.current_key);
@@ -1235,6 +1379,24 @@ const getLineItems = async ({ draftId, uploadId, threshold, unitId, year }) => {
     factsResult.rows.map((row) => [row.key, Number(row.value_numeric)])
   );
 
+  if (currentSharedSnapshot?.factsByKey?.size) {
+    currentSharedSnapshot.factsByKey.forEach((value, key) => {
+      factsMap.set(key, value);
+    });
+  }
+
+  Object.entries(currentSharedStaticFacts).forEach(([key, value]) => {
+    if (value !== null && value !== undefined) {
+      factsMap.set(key, value);
+    }
+  });
+
+  currentSharedDynamicItemMap.forEach((item, code) => {
+    if (item.amount_yuan !== null && item.amount_yuan !== undefined) {
+      factsMap.set(`amount_line_item_${code}`, item.amount_yuan);
+    }
+  });
+
   let prevFactsMap = new Map();
   if (unitId && year) {
     const prevYear = Number(year) - 1;
@@ -1251,6 +1413,26 @@ const getLineItems = async ({ draftId, uploadId, threshold, unitId, year }) => {
     }
   }
 
+  if (previousSharedSnapshot?.factsByKey?.size) {
+    previousSharedSnapshot.factsByKey.forEach((value, key) => {
+      prevFactsMap.set(key, value);
+    });
+  }
+
+  Object.entries(previousSharedStaticFacts).forEach(([key, value]) => {
+    if (value !== null && value !== undefined) {
+      prevFactsMap.set(key, value);
+    }
+  });
+
+  const prevLineItemMap = new Map();
+  previousSharedDynamicItemMap.forEach((item, code) => {
+    if (item.amount_yuan !== null && item.amount_yuan !== undefined) {
+      prevLineItemMap.set(code, item.amount_yuan);
+      prevFactsMap.set(`amount_line_item_${code}`, item.amount_yuan);
+    }
+  });
+
   let prevHistoryMap = new Map();
   if (unitId && year && staticPrevKeys.length > 0) {
     const prevYear = Number(year) - 1;
@@ -1265,11 +1447,11 @@ const getLineItems = async ({ draftId, uploadId, threshold, unitId, year }) => {
            AND key = ANY($4)
          ORDER BY
            CASE stage
-             WHEN 'BUDGET' THEN 0
-             WHEN 'FINAL' THEN 1
+             WHEN $5 THEN 0
+             WHEN $6 THEN 1
              ELSE 2
            END`,
-        [unitId, prevYear, ['BUDGET', 'FINAL'], prevHistoryKeys]
+        [unitId, prevYear, [normalizedStage, fallbackStage], prevHistoryKeys, normalizedStage, fallbackStage]
       );
 
       prevHistoryMap = new Map();
@@ -1296,12 +1478,14 @@ const getLineItems = async ({ draftId, uploadId, threshold, unitId, year }) => {
 
   let previousReasonMap = new Map();
   if (unitId && year) {
-    previousReasonMap = await fetchPreviousLineItemReasons({ unitId, year });
+    previousReasonMap = await fetchPreviousLineItemReasons({ unitId, year, stage: normalizedStage });
     const pdfReasonMap = await fetchPreviousReasonsFromPdf({
       departmentId,
       unitId,
       year,
-      items: dynamicItems
+      items: dynamicItems,
+      previousSnapshot: previousSharedSnapshot,
+      reportType: normalizedStage
     });
 
     for (const [itemKey, reasonText] of pdfReasonMap.entries()) {

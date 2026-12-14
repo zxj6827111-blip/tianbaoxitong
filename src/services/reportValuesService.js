@@ -1,6 +1,7 @@
 const db = require('../db');
 const { fetchLatestSuggestions } = require('../repositories/suggestionRepository');
 const { fetchReasonThreshold, getLineItems } = require('./lineItemsService');
+const { loadSharedBudgetSnapshot } = require('./sharedBudgetCompatService');
 const { getUploadFilePath } = require('./uploadStorage');
 const { sanitizeManualTextByKey } = require('./manualTextSanitizer');
 
@@ -65,62 +66,42 @@ const findRowValue = (rows, keywords, options = {}) => {
   return null;
 };
 
-const extractPreviousBudgetValues = async ({ unitId, year }) => {
+const extractPreviousBudgetValues = async ({ unitId, year, reportType = 'BUDGET' }) => {
   if (!unitId || !year) return {};
   const prevYear = Number(year) - 1;
   if (!Number.isInteger(prevYear) || prevYear <= 0) return {};
 
-  const unitResult = await db.query(
-    `SELECT department_id
-     FROM org_unit
-     WHERE id = $1`,
-    [unitId]
-  );
-
-  const departmentId = unitResult.rows[0]?.department_id || null;
-  if (!departmentId) return {};
-
-  const tableResult = await db.query(
-    `SELECT td.table_key, td.data_json
-     FROM org_dept_table_data td
-     JOIN org_dept_annual_report ar ON ar.id = td.report_id
-     WHERE ar.department_id = $1
-       AND ar.unit_id = $2
-       AND ar.year = $3
-       AND ar.report_type = 'BUDGET'`,
-    [departmentId, unitId, prevYear]
-  );
-
-  const tableMap = new Map();
-  tableResult.rows.forEach((row) => {
-    let rows = row.data_json;
-    if (typeof rows === 'string') {
-      try {
-        rows = JSON.parse(rows);
-      } catch (error) {
-        rows = [];
-      }
-    }
-    if (!Array.isArray(rows)) {
-      rows = [];
-    }
-    tableMap.set(row.table_key, rows);
+  const previousSnapshot = await loadSharedBudgetSnapshot({
+    unitId,
+    year: prevYear,
+    reportType
   });
 
-  return {
-    budget_revenue_total: findRowValue(tableMap.get('income_summary'), ['收入合计', '收入总计']),
-    budget_revenue_fiscal: findRowValue(tableMap.get('income_summary'), ['财政拨款收入']),
-    budget_revenue_business: findRowValue(tableMap.get('income_summary'), ['事业收入']),
-    budget_revenue_operation: findRowValue(tableMap.get('income_summary'), ['事业单位经营收入', '经营收入']),
-    budget_revenue_other: findRowValue(tableMap.get('income_summary'), ['其他收入']),
-    budget_expenditure_total: findRowValue(tableMap.get('expenditure_summary'), ['支出合计', '支出总计']),
-    budget_expenditure_basic: findRowValue(tableMap.get('expenditure_summary'), ['基本支出']),
-    budget_expenditure_project: findRowValue(tableMap.get('expenditure_summary'), ['项目支出']),
-    fiscal_grant_expenditure_total: findRowValue(tableMap.get('fiscal_grant_summary'), ['财政拨款支出', '支出合计'], { exclude: ['收入'] }),
-    fiscal_grant_expenditure_general: findRowValue(tableMap.get('fiscal_grant_summary'), ['一般公共预算'], { exclude: ['收入'] }),
-    fiscal_grant_expenditure_gov_fund: findRowValue(tableMap.get('fiscal_grant_summary'), ['政府性基金'], { exclude: ['收入'] }),
-    fiscal_grant_expenditure_capital: findRowValue(tableMap.get('fiscal_grant_summary'), ['国有资本经营预算'], { exclude: ['收入'] })
-  };
+  if (!previousSnapshot?.report) {
+    return {};
+  }
+
+  const keys = [
+    'budget_revenue_total',
+    'budget_revenue_fiscal',
+    'budget_revenue_business',
+    'budget_revenue_operation',
+    'budget_revenue_other',
+    'budget_expenditure_total',
+    'budget_expenditure_basic',
+    'budget_expenditure_project',
+    'fiscal_grant_expenditure_total',
+    'fiscal_grant_expenditure_general',
+    'fiscal_grant_expenditure_gov_fund',
+    'fiscal_grant_expenditure_capital'
+  ];
+
+  return keys.reduce((acc, key) => {
+    if (previousSnapshot.factsByKey.has(key)) {
+      acc[key] = previousSnapshot.factsByKey.get(key);
+    }
+    return acc;
+  }, {});
 };
 
 const buildDeltaText = (current, prev, prevYear) => {
@@ -141,10 +122,11 @@ const buildDeltaText = (current, prev, prevYear) => {
  * Fetch the previous year's EXPLANATION_CHANGE_REASON text from org_dept_text_content.
  * Returns the reason text or empty string if not found.
  */
-const fetchPreviousChangeReason = async ({ unitId, year }) => {
+const fetchPreviousChangeReason = async ({ unitId, year, reportType = 'BUDGET' }) => {
   if (!unitId || !year) return '';
   const prevYear = Number(year) - 1;
   if (!Number.isInteger(prevYear) || prevYear <= 0) return '';
+  const normalizedReportType = String(reportType || '').toUpperCase() === 'FINAL' ? 'FINAL' : 'BUDGET';
 
   const unitResult = await db.query(
     'SELECT department_id FROM org_unit WHERE id = $1',
@@ -158,10 +140,10 @@ const fetchPreviousChangeReason = async ({ unitId, year }) => {
      FROM org_dept_text_content
      WHERE department_id = $1
        AND year = $2
-       AND report_type = 'BUDGET'
+       AND report_type = $3
        AND category = 'EXPLANATION_CHANGE_REASON'
-       AND unit_id = $3`,
-    [departmentId, prevYear, unitId]
+       AND unit_id = $4`,
+    [departmentId, prevYear, normalizedReportType, unitId]
   );
 
   return result.rows[0]?.content_text || '';
@@ -218,7 +200,7 @@ const resolveLatestSuggestions = async ({ unitId, year, factsByKey }) => {
 
 const loadDraftInputs = async (draftId) => {
   const draftResult = await db.query(
-    `SELECT d.id, d.unit_id, d.year, d.upload_id, d.template_version, u.file_name, u.caliber
+    `SELECT d.id, d.unit_id, d.year, d.upload_id, d.template_version, d.stage, u.file_name, u.caliber
      FROM report_draft d
      JOIN upload_job u ON u.id = d.upload_id
      WHERE d.id = $1`,
@@ -239,6 +221,25 @@ const loadDraftInputs = async (draftId) => {
     [draft.upload_id]
   );
 
+  const sharedSnapshot = await loadSharedBudgetSnapshot({
+    unitId: draft.unit_id,
+    year: draft.year,
+    reportType: draft.stage || 'BUDGET'
+  });
+
+  const factsMap = new Map(
+    factsResult.rows.map((row) => [
+      row.key,
+      row.value_numeric !== null && row.value_numeric !== undefined ? Number(row.value_numeric) : null
+    ])
+  );
+
+  if (sharedSnapshot?.factsByKey?.size) {
+    sharedSnapshot.factsByKey.forEach((value, key) => {
+      factsMap.set(key, value);
+    });
+  }
+
   const manualResult = await db.query(
     `SELECT key, value_json, value_text, value_numeric
      FROM manual_inputs
@@ -252,12 +253,16 @@ const loadDraftInputs = async (draftId) => {
     uploadId: draft.upload_id,
     threshold,
     unitId: draft.unit_id,
-    year: draft.year
+    year: draft.year,
+    stage: draft.stage || 'BUDGET'
   });
 
   return {
     draft,
-    facts: factsResult.rows,
+    facts: Array.from(factsMap.entries()).map(([key, value_numeric]) => ({
+      key,
+      value_numeric
+    })),
     manualInputs: manualResult.rows,
     lineItems,
     uploadFilePath
@@ -328,8 +333,11 @@ const buildFinalValues = async (draftId) => {
   const existingBudgetExplanationText = values.manual_inputs.budget_explanation?.value_text
     ? String(values.manual_inputs.budget_explanation.value_text)
     : '';
-  const shouldAutoBuildBudgetExplanation = !existingBudgetExplanationText
-    || shouldRegenerateBudgetExplanation(existingBudgetExplanationText);
+  const shouldAutoBuildBudgetExplanation = (payload.draft.stage || 'BUDGET') === 'BUDGET'
+    && (
+      !existingBudgetExplanationText
+      || shouldRegenerateBudgetExplanation(existingBudgetExplanationText)
+    );
 
   if (shouldAutoBuildBudgetExplanation) {
     const unitName = values.manual_inputs.unit_full_name?.value_text || orgUnitName || '';
@@ -348,12 +356,14 @@ const buildFinalValues = async (draftId) => {
 
     const previousValues = await extractPreviousBudgetValues({
       unitId: payload.draft.unit_id,
-      year: payload.draft.year
+      year: payload.draft.year,
+      reportType: payload.draft.stage || 'BUDGET'
     });
 
     const previousChangeReason = await fetchPreviousChangeReason({
       unitId: payload.draft.unit_id,
-      year: payload.draft.year
+      year: payload.draft.year,
+      reportType: payload.draft.stage || 'BUDGET'
     });
 
     const budgetExplanation = buildBudgetExplanationText({

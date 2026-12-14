@@ -22,7 +22,9 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { migrateUp } = require('./helpers/migrations');
 const { hashPassword } = require('../src/auth/password');
-const { generateSampleUnitBuffer } = require('../scripts/gen_sample_unit_xlsx');
+const { namedBudget } = require('./helpers/namedBudget');
+const crypto = require('node:crypto');
+const digest = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 const { getReportFilePath } = require('../src/services/reportStorage');
 
 const seedReporter = async () => {
@@ -75,18 +77,21 @@ const loginReporter = async () => {
 };
 
 const uploadAndParse = async (token) => {
-  const buffer = await generateSampleUnitBuffer({ year: 2024 });
+  const buffer = namedBudget('Report Unit');
   const uploadResponse = await request(app)
     .post('/api/uploads')
     .set('Authorization', `Bearer ${token}`)
     .field('year', '2024')
     .attach('file', buffer, 'sample_unit.xlsx');
 
+  expect(uploadResponse.status).toBe(201);
   const parseResponse = await request(app)
     .post(`/api/uploads/${uploadResponse.body.upload_id}/parse`)
     .set('Authorization', `Bearer ${token}`)
     .send();
 
+  expect(parseResponse.status).toBe(200);
+  expect(parseResponse.body.draft_id).toBe(uploadResponse.body.draft_id);
   return parseResponse.body.draft_id;
 };
 
@@ -110,7 +115,7 @@ const createMockReportVersion = async (draftId) => {
     `UPDATE report_version
      SET pdf_path = $1, pdf_sha256 = $2, excel_path = $3, excel_sha256 = $4
      WHERE id = $5`,
-    [pdfPath, 'mock_pdf_sha', excelPath, 'mock_excel_sha', reportVersionId]
+    [pdfPath, digest('dummy pdf content'), excelPath, digest('dummy excel content'), reportVersionId]
   );
 
   return reportVersionId;
@@ -138,6 +143,13 @@ describe('report generation', () => {
     const token = await loginReporter();
     const draftId = await uploadAndParse(token);
 
+    const missing = await request(app).post('/api/drafts/undefined/generate').set('Authorization', `Bearer ${token}`);
+    expect(missing.status).toBe(400);
+    expect(missing.body.code).toBe('INVALID_DRAFT_ID');
+    const missingVersion = await request(app).get('/api/report_versions/undefined/download/pdf')
+      .set('Authorization', `Bearer ${token}`);
+    expect(missingVersion.status).toBe(400);
+    expect(missingVersion.body.code).toBe('INVALID_REPORT_ID');
     const generateResponse = await request(app)
       .post(`/api/drafts/${draftId}/generate`)
       .set('Authorization', `Bearer ${token}`)
@@ -159,26 +171,29 @@ describe('report generation', () => {
 
     await db.query(
       `INSERT INTO manual_inputs (draft_id, key, value_text)
-       VALUES ($1, 'unit_full_name', 'Report Unit'),
-              ($1, 'report_contact', '13800000000')`,
+       VALUES ($1, 'report_contact', '13800000000')`,
       [draftId]
     );
 
-    await db.query(
+    const name = await db.query("SELECT value_text FROM manual_inputs WHERE draft_id=$1 AND key='unit_full_name'", [draftId]);
+    expect(name.rows[0].value_text.replace(/\s/g, '')).toBe('ReportUnit');
+    const submitted = await db.query(
       `UPDATE report_draft
        SET status = 'SUBMITTED', updated_at = now()
-       WHERE id = $1`,
+       WHERE id = $1 RETURNING updated_at`,
       [draftId]
     );
 
     const generateResponse = await request(app)
       .post(`/api/drafts/${draftId}/generate`)
       .set('Authorization', `Bearer ${token}`)
-      .send();
+      .send({ if_match_updated_at: submitted.rows[0].updated_at, confirm: true, preview_id: crypto.randomUUID() });
 
     expect(generateResponse.status).toBe(400);
     expect(generateResponse.body.code).toBe('FATAL_VALIDATION');
 
+    expect(generateResponse.body.fatal_count).toBeGreaterThan(0);
+    expect((await db.query('SELECT id FROM report_version')).rowCount).toBe(0);
     const reportVersionId = await createMockReportVersion(draftId);
 
     const pdfResponse = await request(app)
@@ -211,5 +226,10 @@ describe('report generation', () => {
     expect(versionResult.rows[0].template_version).toBe('shanghai_v1');
     expect(versionResult.rows[0].draft_snapshot_hash).toBeTruthy();
     expect(versionResult.rows[0].is_frozen).toBe(true);
+    await fs.writeFile(getReportFilePath({ reportVersionId, suffix: 'report.pdf' }), 'changed');
+    const changed = await request(app).get(`/api/report_versions/${reportVersionId}/download/pdf`)
+      .set('Authorization', `Bearer ${token}`);
+    expect(changed.status).toBe(409);
+    expect(changed.body.code).toBe('REPORT_CHANGED');
   });
 });

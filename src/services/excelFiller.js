@@ -1,4 +1,8 @@
-﻿const path = require('node:path');
+const fs = require('node:fs/promises');
+const crypto = require('node:crypto');
+const { AppError } = require('../errors');
+const { disclosureHeadings, projectHeadings, edition, issuerTitle, tableNine } = require('./budgetPublicLayout');
+const { fillBudgetTables } = require('./budgetTableExport');
 const ExcelJS = require('exceljs');
 const XLSX = require('xlsx');
 
@@ -30,41 +34,37 @@ const ensureSentence = (text) => {
   return trimmed ? `${trimmed}。` : '';
 };
 
-const normalizeReason = (text) => String(text || '')
-  .trim()
-  .replace(/^主要用于[:：]?\s*/g, '')
-  .replace(/^主要原因是[:：]?\s*/g, '')
-  .replace(/\d{4}年(?:当年)?预算执行数[^。；;\n]*[。；;]?/g, '')
-  .replace(/上年(?:预算)?执行数[^。；;\n]*[。；;]?/g, '')
-  .replace(/\s+/g, ' ')
-  .trim();
-
-const compactReason = (text) => {
-  const normalized = normalizeReason(text);
-  if (!normalized) return '';
-  const firstSentence = normalized.split(/[。；;]/).map((part) => part.trim()).find(Boolean) || normalized;
-  return firstSentence.length > 48 ? `${firstSentence.slice(0, 48)}...` : firstSentence;
-};
-
+// Preserve supplemental explanations in full. An embedded amount (e.g. one
+// component's cost) is not proof that a sentence already contains the total.
 const buildLineItemLines = (values) => {
   const items = Array.isArray(values?.line_items_reason) ? values.line_items_reason : [];
-  return items
-    .map((item, index) => {
-      const amountValue = Number(item.amount_current_wanyuan);
-      if (!Number.isFinite(amountValue) || amountValue <= 0) return null;
-      const amountText = amountValue.toFixed(2);
-      const rawReason = item.reason_text && String(item.reason_text).trim()
-        ? String(item.reason_text).trim()
-        : '';
-
-      if (rawReason && /万元/.test(rawReason)) {
-        return `${index + 1}. ${ensureSentence(rawReason)}`;
+  const lines = [];
+  for (const item of items) {
+    const value = item.amount_current_wanyuan;
+    if (value == null || value === '' || !Number.isFinite(Number(value))) {
+      failExport('预算明细金额待核实。');
+    }
+    if (Number(value) === 0) continue;
+    const amount = Number(value).toLocaleString('en-US', {
+      useGrouping: false, minimumFractionDigits: 2, maximumFractionDigits: 2
+    });
+    const displayed = Number(amount) === 0 ? (Number(value) * 10000).toFixed(2) + '元' : amount + '万元';
+    const raw = String(item.reason_text || '').trim();
+    const label = String(item.item_label || '').trim();
+    if (!label) failExport('预算明细科目待核实。');
+    const full = raw.match(/^[“"](.+?)[”"]科目\s*([\d,.]+)万元[，,](.*)$/s);
+    let reason = raw;
+    if (full) {
+      if (full[1] !== label || Number(full[2].replace(/,/g, '')) !== Number(amount)) {
+        failExport('科目说明与预算明细不符，请核对。');
       }
-
-      const reason = compactReason(rawReason) || '待填写';
-      return `${index + 1}. “${item.item_label}”科目${amountText}万元，主要用于${ensureSentence(reason)}`;
-    })
-    .filter(Boolean);
+      reason = full[3];
+    }
+    reason = reason.replace(/^主要用于[:：]?\s*/, '');
+    const suffix = reason ? '，主要用于' + ensureSentence(reason) : '。';
+    lines.push((lines.length + 1) + '. “' + label + '”科目' + displayed + suffix);
+  }
+  return lines;
 };
 
 const normalizeBudgetChangeReason = (text) => {
@@ -101,11 +101,17 @@ const inferFiscalTrend = (text) => {
   const reasonLine = source.match(BUDGET_CHANGE_REASON_LINE_SINGLE_REGEX);
   if (reasonLine?.[1]) return reasonLine[1];
 
-  return '增加（减少）';
+  return '';
 };
 
 const buildProjectExpenseBlock = (values) => {
   const read = (key) => resolveManualText(values, key);
+  if (read('project_not_applicable')) {
+    if (values?.facts?.budget_expenditure_project !== 0 || read('project_not_applicable') !== '本年度未安排项目支出。') {
+      failExport('无项目声明与原表项目支出不符。');
+    }
+    return '七、项目经费情况说明\n本年度未安排项目支出。';
+  }
   const sections = [
     { title: '一、项目概述', text: read('project_overview') },
     { title: '二、立项依据', text: read('project_basis') },
@@ -122,7 +128,7 @@ const buildProjectExpenseBlock = (values) => {
   const lines = ['七、项目经费情况说明'];
   for (const section of sections) {
     lines.push(section.title);
-    lines.push(section.text && section.text.trim() ? section.text.trim() : '无');
+    lines.push(section.text && section.text.trim() ? section.text.trim() : '待填写');
   }
   return lines.join('\n');
 };
@@ -133,8 +139,7 @@ const buildPayload = ({ values, year, caliber = 'unit' }) => {
   const isDepartment = normalizedCaliber === 'department';
   const subjectLabel = isDepartment ? '部门' : '单位';
 
-  const unitName = normalizeUnitName(resolveManualText(values, 'unit_full_name'))
-    || normalizeUnitName(resolveManualText(values, 'main_functions'));
+  const unitName = normalizeUnitName(resolveManualText(values, 'unit_full_name'));
   const budgetExplanationRaw = resolveManualText(values, 'budget_explanation');
   const budgetExplanation = stripBudgetChangeReasonLine(budgetExplanationRaw);
   const budgetChangeReason = normalizeBudgetChangeReason(resolveManualText(values, 'budget_change_reason'))
@@ -142,9 +147,9 @@ const buildPayload = ({ values, year, caliber = 'unit' }) => {
   const fiscalTrend = inferFiscalTrend(budgetExplanationRaw);
   const otherNotes = resolveManualText(values, 'other_notes');
   const projectExpenseBlock = buildProjectExpenseBlock(values);
-  const mergedOtherNotes = isDepartment
-    ? otherNotes
-    : (/项目经费情况说明/.test(otherNotes) ? otherNotes : [otherNotes, projectExpenseBlock].filter(Boolean).join('\n\n'));
+  // The Putuo unit template ends at section six; project disclosure is a
+  // separate section of the department template only.
+  const projectTitle = resolveManualText(values, 'project_not_applicable') ? '' : resolveManualText(values, 'project_title');
 
   const targetSheetNames = {
     functions: isDepartment ? '部门主要职能' : '单位职能',
@@ -164,8 +169,12 @@ const buildPayload = ({ values, year, caliber = 'unit' }) => {
 
   const explanationLines = [];
   if (budgetExplanation) explanationLines.push(budgetExplanation);
-  explanationLines.push(`财政拨款收入支出${fiscalTrend}的主要原因是${ensureSentence(budgetChangeReason || '待填写')}`);
-  explanationLines.push('财政拨款支出主要内容如下：');
+  const reasonPrefix = !fiscalTrend || fiscalTrend === '增加（减少）'
+    ? '财政拨款收支预算变动说明：' : '财政拨款收入支出' + fiscalTrend + '的主要原因是';
+  explanationLines.push(reasonPrefix + ensureSentence(budgetChangeReason || '待填写'));
+  if (values?.line_items_reason?.some(item => Number(item.amount_current_wanyuan))) {
+    explanationLines.push('财政拨款支出主要内容如下：');
+  }
 
   return {
     caliber: normalizedCaliber,
@@ -176,21 +185,6 @@ const buildPayload = ({ values, year, caliber = 'unit' }) => {
     coverUnitText: unitName
       ? `${isDepartment ? '预算主管部门' : '预算单位'}：${unitName}`
       : '',
-    sheetMap: [
-      { sourceCandidates: ['2.11单位职能（单位）', '3.11部门主要职能（部门）'], target: targetSheetNames.functions },
-      { sourceCandidates: ['2.12单位机构设置（单位）', '3.12部门机构设置（部门）'], target: targetSheetNames.org },
-      { sourceCandidates: ['2.13名词解释（单位）', '3.13名词解释（部门）'], target: '名词解释' },
-      { sourceCandidates: ['2.15单位收支总表', '3.15部门收支总表'], target: targetSheetNames.incomeExpense },
-      { sourceCandidates: ['2.16单位收入总表', '3.16部门收入总表'], target: targetSheetNames.income },
-      { sourceCandidates: ['2.17单位支出总表', '3.17部门支出总表'], target: targetSheetNames.expenditure },
-      { sourceCandidates: ['2.18单位财政拨款收支总表', '3.19部门财政拨款收支总表'], target: targetSheetNames.fiscalGrant },
-      { sourceCandidates: ['2.20单位一般公共预算拨款表', '3.21部门一般公共预算支出功能分类预算表'], target: targetSheetNames.generalPublic },
-      { sourceCandidates: ['2.21单位政府性基金拨款表', '3.22部门政府性基金预算支出功能分类预算表'], target: targetSheetNames.govFund },
-      { sourceCandidates: ['2.22单位国有资本经营预算拨款表 ', '3.23部门国有资本经营预算支出功能分类预算表'], target: targetSheetNames.capital },
-      { sourceCandidates: ['2.23单位一般公共预算拨款基本支出明细表', '3.24部门一般公共预算基本支出部门预算经济分类预算表'], target: targetSheetNames.basicDetail },
-      { sourceCandidates: ['2.25单位“三公”经费和机关运行费预算表', '3.25部门“三公”经费和机关运行经费预算表'], target: targetSheetNames.threePublic },
-      { sourceCandidates: ['2.26其他相关情况说明（单位）', '3.26其他相关情况说明（部门）'], target: '其他相关情况说明' }
-    ],
     sheetNames: {
       cover: '封面',
       directory: '目录',
@@ -220,7 +214,8 @@ const buildPayload = ({ values, year, caliber = 'unit' }) => {
       main_functions: resolveManualText(values, 'main_functions'),
       organizational_structure: resolveManualText(values, 'organizational_structure'),
       glossary: resolveManualText(values, 'glossary'),
-      other_notes: mergedOtherNotes,
+      other_notes: otherNotes,
+      project_title: projectTitle,
       explanation_block: explanationLines.filter(Boolean).join('\n'),
       project_expense: projectExpenseBlock
     },
@@ -439,13 +434,51 @@ const wrapTextToPhysicalLines = (text, charsPerLine) => {
   return physicalLines;
 };
 
+// The two disclosure sheets use one fixed-height Excel row per physical line.
+// A printed page break is preferable to merging text or shrinking the font:
+// the cell addresses, printed amounts and independently checked text stay intact.
+const paginateDisclosure = (sheet, paragraphs, headings) => {
+  if (!paragraphs?.length) return;
+  const { top, bottom } = sheet.pageSetup.margins;
+  const height = 210 * 72 / 25.4 - (top + bottom) * 72; // landscape A4 in points
+  const line = sheet.getRow(3).height;
+  const title = [1, 2].reduce((h, r) => h + (sheet.getRow(r).height || sheet.properties.defaultRowHeight), 0);
+  const full = Math.floor(height / line);
+  const first = Math.floor((height - title) / line);
+  if (first < 3) failExport('情况说明可打印高度不足，请核对公开模板。');
+  const lastHeading = paragraphs.findLastIndex(lines => headings.includes(lines[0]));
+  let remaining = first;
+  let row = 3;
+  // After placing the final heading, Calc can flow the tail naturally.
+  for (let i = 0; i <= lastHeading; i++) {
+    const lines = paragraphs[i];
+    let keep = 1;
+    if (headings.includes(lines[0])) {
+      const next = paragraphs[i + 1]?.length || 0;
+      // If the first paragraph itself is longer than a page, keep its first
+      // two lines with the heading and let the remainder continue normally.
+      keep = 1 + next <= full ? 1 + next : 1 + Math.min(next, 2);
+    }
+    for (let j = 0; j < lines.length; j++, row++) {
+      if (row > 3 && remaining < (j === 0 ? keep : 1)) {
+        sheet.getRow(row - 1).addPageBreak(1, 16384);
+        remaining = full;
+      }
+      remaining--;
+    }
+  }
+};
+
 const FIRST_LINE_INDENT = '\u3000\u3000';
 const TOP_LEVEL_SECTION_REGEX = /([^\n])\s*(?=([一二三四五六七八九十]{1,3}、))/g;
 const SUB_LEVEL_SECTION_REGEX = /([^\n])\s*(?=([（(][一二三四五六七八九十]{1,3}[）)]))/g;
 const NOTE_LINE_REGEX = /^\u6ce8[:\uff1a]/;
 const TOP_LEVEL_SECTION_LINE_REGEX = /^[一二三四五六七八九十]{1,3}、/;
 const SUB_SECTION_LINE_REGEX = /^[（(][一二三四五六七八九十]{1,3}[）)]/;
-const NARRATIVE_WRAP_WIDTH_FACTOR = 0.9;
+// For line-by-line Chinese text leave room for fallback font metrics and
+// punctuation. Automatic wrapped explanation cells require more leading.
+const NARRATIVE_WRAP_WIDTH_FACTOR = 0.80;
+const EXPLANATION_WRAP_WIDTH_FACTOR = 0.65;
 
 const insertSectionParagraphBreaks = (text, { splitSubSections = true } = {}) => {
   if (!text) return '';
@@ -559,33 +592,6 @@ const findSheetBodyFont = (sheet, startRow = 1, startCol = 1, maxProbeRows = 30)
     }
   }
   return null;
-};
-
-const copyCellStyleFromSource = ({ sourceCell, targetCell, templateFallbackFont }) => {
-  if (!sourceCell || !targetCell) return;
-
-  if (sourceCell.numFmt) targetCell.numFmt = sourceCell.numFmt;
-  if (sourceCell.border && Object.keys(sourceCell.border).length > 0) {
-    targetCell.border = cloneValue(sourceCell.border);
-  }
-  if (sourceCell.fill && Object.keys(sourceCell.fill).length > 0) {
-    targetCell.fill = cloneValue(sourceCell.fill);
-  }
-  if (sourceCell.alignment && Object.keys(sourceCell.alignment).length > 0) {
-    targetCell.alignment = cloneValue(sourceCell.alignment);
-  }
-
-  if (!hasFont(targetCell.font) && hasFont(templateFallbackFont)) {
-    targetCell.font = cloneValue(templateFallbackFont);
-  }
-};
-
-const cloneCellValue = (value) => {
-  if (value === undefined || value === null) return null;
-  if (value instanceof Date) return new Date(value.getTime());
-  if (Array.isArray(value)) return value.map((item) => cloneCellValue(item));
-  if (typeof value === 'object') return cloneValue(value);
-  return value;
 };
 
 const isMeaningfulCellValue = (value) => {
@@ -741,72 +747,8 @@ const pruneSheetAfterRow = (sheet, lastRowToKeep) => {
     for (let colNo = 1; colNo <= clearColEnd; colNo += 1) {
       const cell = row.getCell(colNo);
       cell.value = null;
-      cell.border = undefined;
-      cell.fill = undefined;
+      cell.style = { ...cell.style, border: undefined, fill: undefined };
     }
-  }
-};
-
-const BUDGET_FORM_LABEL_MATCH_REGEX = /(?:单位|部门)预算\s*\d{2}\s*表/;
-const BUDGET_FORM_LABEL_REPLACE_REGEX = /(?:单位|部门)预算\s*\d{2}\s*表/g;
-
-const removeBudgetFormLabels = (sheet) => {
-  if (!sheet) return;
-  sheet.eachRow({ includeEmpty: false }, (row) => {
-    row.eachCell({ includeEmpty: false }, (cell) => {
-      const text = parseCellText(cell.value);
-      if (!text || !BUDGET_FORM_LABEL_MATCH_REGEX.test(text)) return;
-      const cleaned = text
-        .replace(BUDGET_FORM_LABEL_REPLACE_REGEX, '')
-        .replace(/\s{2,}/g, ' ')
-        .trim();
-      cell.value = cleaned || '';
-    });
-  });
-};
-
-const toNumber = (value) => {
-  if (value === null || value === undefined) return null;
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
-  const text = String(value).replace(/,/g, '').trim();
-  if (!text) return null;
-  const parsed = Number(text);
-  return Number.isFinite(parsed) ? parsed : null;
-};
-
-const hasNonZeroNumber = (value) => {
-  const num = toNumber(value);
-  return Number.isFinite(num) && Math.abs(num) > 0.000001;
-};
-
-const removeDuplicateFiscalTotalRows = (sheet) => {
-  if (!sheet) return;
-  const { maxRow, maxCol } = resolveSheetUsedRange(sheet);
-  const totalRows = [];
-  const scanEnd = Math.min(maxRow + 8, 320);
-  const safeMaxCol = Math.max(1, Math.min(maxCol, 12));
-
-  for (let rowNo = 1; rowNo <= scanEnd; rowNo += 1) {
-    const row = sheet.getRow(rowNo);
-    const leftText = parseCellText(row.getCell(1).value).trim();
-    const middleText = parseCellText(row.getCell(3).value).trim();
-    if (leftText !== '收入总计' || middleText !== '支出总计') continue;
-    const hasNumber = hasNonZeroNumber(row.getCell(2).value)
-      || hasNonZeroNumber(row.getCell(4).value)
-      || hasNonZeroNumber(row.getCell(5).value);
-    totalRows.push({ rowNo, hasNumber });
-  }
-
-  if (totalRows.length <= 1) return;
-
-  const keep = totalRows.find((item) => item.hasNumber) || totalRows[0];
-  for (const item of totalRows) {
-    if (item.rowNo === keep.rowNo) continue;
-    const row = sheet.getRow(item.rowNo);
-    for (let colNo = 1; colNo <= safeMaxCol; colNo += 1) {
-      row.getCell(colNo).value = null;
-    }
-    row.height = undefined;
   }
 };
 
@@ -912,7 +854,7 @@ const normalizeEmptyCodeTableLayout = (sheet, options = {}) => {
     for (let colNo = 1; colNo <= colCount; colNo += 1) {
       const cell = row.getCell(colNo);
       cell.value = null;
-      cell.border = cloneValue(thinBlackBorder);
+      cell.style = { ...cell.style, border: cloneValue(thinBlackBorder) };
     }
   }
 
@@ -920,7 +862,7 @@ const normalizeEmptyCodeTableLayout = (sheet, options = {}) => {
   for (let colNo = 1; colNo <= colCount; colNo += 1) {
     const cell = total.getCell(colNo);
     cell.value = null;
-    cell.border = cloneValue(thinBlackBorder);
+    cell.style = { ...cell.style, border: cloneValue(thinBlackBorder) };
   }
   total.getCell(1).value = '合计';
 
@@ -933,28 +875,6 @@ const normalizeEmptyCodeTableLayout = (sheet, options = {}) => {
 };
 
 /**
- * Helper to test if a table is visually empty (all check columns are zero/empty)
- */
-const isTableEmpty = (sheet, checkCols = []) => {
-  let hasData = false;
-  sheet.eachRow((row, rowNumber) => {
-    // Skip header rows (approx check)
-    if (rowNumber < 6) return;
-    for (const colIdx of checkCols) {
-      const cell = row.getCell(colIdx);
-      const val = cell.value;
-      if (val !== null && val !== undefined && val !== '') {
-        const num = Number(val);
-        if (!Number.isNaN(num) && Math.abs(num) > 0.000001) {
-          hasData = true;
-        }
-      }
-    }
-  });
-  return !hasData;
-};
-
-/**
  * Helper to set an "Empty Table" note at the bottom
  */
 const setEmptyTableNote = (sheet, noteText, mergeToCol = 7, options = {}) => {
@@ -962,6 +882,7 @@ const setEmptyTableNote = (sheet, noteText, mergeToCol = 7, options = {}) => {
 
   const {
     preferLastTotalRow = false,
+    afterData = false,
     pruneAfterNote = true,
     outsideTable = false
   } = options;
@@ -983,7 +904,9 @@ const setEmptyTableNote = (sheet, noteText, mergeToCol = 7, options = {}) => {
     }
   });
 
-  if (preferLastTotalRow && lastTotalRowIdx > 0) {
+  if (afterData) {
+    targetRowIdx = maxRow + 1;
+  } else if (preferLastTotalRow && lastTotalRowIdx > 0) {
     targetRowIdx = lastTotalRowIdx + 1;
   } else if (noteRowIdx > 0) {
     targetRowIdx = noteRowIdx;
@@ -999,6 +922,7 @@ const setEmptyTableNote = (sheet, noteText, mergeToCol = 7, options = {}) => {
   const fallbackFont = findSheetBodyFont(sheet, 1, 1, 80);
 
   for (let colNo = 1; colNo <= safeMergeToCol; colNo += 1) {
+    row.getCell(colNo).style = { ...row.getCell(colNo).style };
     row.getCell(colNo).value = null;
   }
 
@@ -1261,156 +1185,76 @@ const normalizeTextCellIndent = ({ sheet, cellAddr = 'A3', formatOptions = {} })
   cell.value = formatted;
 };
 
-const copyWholeTableSheetFromSource = ({ sourceSheet, targetSheet }) => {
-  if (!sourceSheet || !targetSheet) return;
-  const { maxRow, maxCol } = resolveSheetUsedRange(sourceSheet);
-  if (maxRow <= 0 || maxCol <= 0) return;
-
-  const existingMerges = Array.isArray(targetSheet.model?.merges) ? [...targetSheet.model.merges] : [];
-  for (const mergeRef of existingMerges) {
-    try {
-      targetSheet.unMergeCells(mergeRef);
-    } catch (error) {
-      // ignore invalid/unapplied merge refs
-    }
-  }
-
-  for (let colNo = 1; colNo <= maxCol; colNo += 1) {
-    const sourceCol = sourceSheet.getColumn(colNo);
-    const targetCol = targetSheet.getColumn(colNo);
-    targetCol.width = sourceCol.width;
-    targetCol.hidden = sourceCol.hidden;
-    targetCol.outlineLevel = sourceCol.outlineLevel;
-    if (sourceCol.style && Object.keys(sourceCol.style).length > 0) {
-      targetCol.style = cloneValue(sourceCol.style);
-    }
-  }
-
-  for (let rowNo = 1; rowNo <= maxRow; rowNo += 1) {
-    const sourceRow = sourceSheet.getRow(rowNo);
-    const targetRow = targetSheet.getRow(rowNo);
-    targetRow.height = sourceRow.height;
-    targetRow.hidden = sourceRow.hidden;
-    targetRow.outlineLevel = sourceRow.outlineLevel;
-    if (sourceRow.style && Object.keys(sourceRow.style).length > 0) {
-      targetRow.style = cloneValue(sourceRow.style);
-    }
-
-    for (let colNo = 1; colNo <= maxCol; colNo += 1) {
-      const sourceCell = sourceRow.getCell(colNo);
-      const targetCell = targetRow.getCell(colNo);
-
-      targetCell.value = cloneCellValue(sourceCell.value);
-      targetCell.numFmt = sourceCell.numFmt || undefined;
-      targetCell.style = cloneValue(sourceCell.style || {});
-    }
-  }
-
-  if (targetSheet.rowCount > maxRow) {
-    targetSheet.spliceRows(maxRow + 1, targetSheet.rowCount - maxRow);
-  }
-
-  const sourceMerges = Array.isArray(sourceSheet.model?.merges)
-    ? sourceSheet.model.merges
-    : [];
-
-  for (const mergeRef of sourceMerges) {
-    try {
-      targetSheet.mergeCells(mergeRef);
-    } catch (error) {
-      // ignore merge conflicts on malformed refs
-    }
-  }
-
-  if (sourceSheet.pageSetup) targetSheet.pageSetup = cloneValue(sourceSheet.pageSetup);
-  if (sourceSheet.properties) {
-    targetSheet.properties = {
-      ...targetSheet.properties,
-      ...cloneValue(sourceSheet.properties)
-    };
-  }
-  if (sourceSheet.headerFooter) targetSheet.headerFooter = cloneValue(sourceSheet.headerFooter);
-  if (Array.isArray(sourceSheet.views) && sourceSheet.views.length > 0) {
-    targetSheet.views = cloneValue(sourceSheet.views);
-  }
+const failExport = (message, details) => {
+  throw new AppError({ statusCode: 422, code: 'BUDGET_EXPORT_UNVERIFIED', message, details });
 };
 
-const fillExcelTemplate = async ({ templatePath, sourcePath, outputPath, values, year, caliber = 'unit' }) => {
-  if (!sourcePath) {
-    throw new Error('sourcePath is required to fill Excel template');
+// The preview and the public tables must use the same facts. Recheck
+// the persisted snapshot against the original instead of trusting a draft
+// left behind by an older parser or accepting a hand-edited line amount.
+const verifyBudgetSnapshot = (source, values) => {
+  const names = new Map(source.texts.map(t => [t.key, t.value_text]));
+  const items = new Map();
+  const fen = n => n == null || n === '' || !Number.isFinite(Number(n)) ? null : Math.round(n * 100);
+  for (const { key, value_numeric: value } of source.facts) {
+    if (values?.facts && fen(values.facts[key]) !== fen(value)) {
+      failExport('草稿与原件金额不一致，请重新导入并核对。', { key });
+    }
+    const code = key.match(/^amount_line_item_(\d{7})$/)?.[1];
+    if (!code || value === 0) continue;
+    const label = [['class_' + code.slice(0, 3), '类'], ['type_' + code.slice(0, 5), '款'], ['line_item_' + code, '项']]
+      .map(([id, level]) => names.has('name_' + id) ? names.get('name_' + id) + '（' + level + '）' : '').join('');
+    items.set('line_item_' + code, { label, value });
   }
-
-  const payload = buildPayload({ values, year, caliber });
-
-  // 1. Read source workbook with ExcelJS and only accept modern workbook formats.
-  const sourceExt = path.extname(sourcePath).toLowerCase();
-  if (sourceExt !== '.xlsx' && sourceExt !== '.xlsm') {
-    throw new Error('Only .xlsx/.xlsm source files are supported for template filling.');
+  for (const item of values?.line_items_reason || []) {
+    const key = String(item.item_key || '').replace(/^amount_/, '');
+    const fact = items.get(key);
+    if (!fact || !fact.label || String(item.item_label).trim() !== fact.label
+      || fen(Number(item.amount_current_wanyuan) * 10000) !== fen(fact.value)) {
+      failExport('科目说明与原件不符或重复，请核对。', { key });
+    }
+    if (!String(item.reason_text || '').replace(/^主要用于[:：]?/, '').trim()) {
+      failExport('请填写该科目的实际用途。', { key });
+    }
+    items.delete(key);
   }
-  const sourceWb = new ExcelJS.Workbook();
-  await sourceWb.xlsx.readFile(sourcePath);
+  if (items.size) failExport('编制说明缺少财政拨款支出科目。', { keys: [...items.keys()] });
+};
 
-  // 2. Load template using ExcelJS (must be .xlsx)
+const fillExcelTemplate = async ({
+  templatePath, sourcePath, outputPath, values, year, caliber = 'unit',
+  expectedSourceSha, unitName, departmentName
+}) => {
+  const { readBudgetSource } = require('./budgetSource');
+  const manualName = normalizeUnitName(resolveManualText(values, 'unit_full_name'));
+  const source = readBudgetSource(sourcePath, {
+    year, caliber,
+    unitName: unitName || (caliber === 'unit' ? manualName || undefined : undefined),
+    departmentName: departmentName || (caliber === 'department' ? manualName || undefined : undefined)
+  });
+  const { identity } = source;
+  if (expectedSourceSha && expectedSourceSha !== identity.sha256) failExport('原件已改变，请重新核对。');
+  if (identity.warnings?.length) failExport('源表存在尚未核实的差异。', { warnings: identity.warnings });
+  edition(identity.year);
+  verifyBudgetSnapshot(source, values);
+  const name = (caliber === 'department' ? departmentName : unitName) || manualName || identity.name;
+  const comparable = v => v.normalize('NFKC').replace(/\s/g, '');
+  if (manualName && comparable(manualName) !== comparable(name)) failExport('报告名称与所选编制主体不一致。');
+  const payload = buildPayload({
+    year: identity.year, caliber,
+    values: { ...values, manual_inputs: { ...values?.manual_inputs, unit_full_name: { value_text: name } } }
+  });
+  const required = ['main_functions', 'organizational_structure', 'glossary', 'other_notes', 'explanation_block'];
+  if (!resolveManualText(values, 'budget_explanation')) failExport('请先补充预算编制说明。');
+  if (caliber === 'department') required.push('project_expense');
+  for (const key of required) {
+    if (!payload.manualTexts[key] || /待填写/.test(payload.manualTexts[key])) failExport('请先补充预算说明。', { key });
+  }
+  const template = await fs.readFile(templatePath);
+  const templateSha = crypto.createHash('sha256').update(template).digest('hex');
   const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.readFile(templatePath);
-
-  // 3. Process Sheet Mapping
-  for (const mapping of payload.sheetMap) {
-    if (mapping.target === payload.sheetNames.explanation) continue;
-
-    // Resolve source sheet name
-    let sourceSheet = null;
-    const candidates = mapping.sourceCandidates || (mapping.source ? [mapping.source] : []);
-
-    for (const name of candidates) {
-      const candidateSheet = sourceWb.getWorksheet(name);
-      if (candidateSheet) {
-        sourceSheet = candidateSheet;
-        break;
-      }
-    }
-
-    if (!sourceSheet) continue;
-
-    const targetSheet = workbook.getWorksheet(mapping.target);
-
-    if (!sourceSheet || !targetSheet) continue;
-    const isTableSheet = payload.tableSheets.includes(mapping.target);
-
-    if (isTableSheet) {
-      copyWholeTableSheetFromSource({
-        sourceSheet,
-        targetSheet
-      });
-      continue;
-    }
-
-    const fallbackFont = findSheetBodyFont(targetSheet, 1, 1, 80);
-
-    const { maxRow, maxCol } = resolveSheetUsedRange(sourceSheet);
-    if (maxRow <= 0 || maxCol <= 0) continue;
-
-    // Copy data cell by cell with formula+style support.
-    for (let rowNo = 1; rowNo <= maxRow; rowNo += 1) {
-      const sourceRow = sourceSheet.getRow(rowNo);
-      for (let colNo = 1; colNo <= maxCol; colNo += 1) {
-        const sourceCell = sourceRow.getCell(colNo);
-        const targetRow = targetSheet.getRow(rowNo);
-        const targetCell = targetRow.getCell(colNo);
-
-        if (sourceCell.value !== null && sourceCell.value !== undefined) {
-          targetCell.value = cloneCellValue(sourceCell.value);
-          targetCell.numFmt = sourceCell.numFmt || undefined;
-        }
-
-        copyCellStyleFromSource({
-          sourceCell,
-          targetCell,
-          templateFallbackFont: fallbackFont
-        });
-      }
-    }
-  }
+  await workbook.xlsx.load(template);
+  const tables = fillBudgetTables({ source, workbook, payload });
 
   // 4. Update Year Wrappers
   const yearNum = Number(payload.year);
@@ -1447,20 +1291,13 @@ const fillExcelTemplate = async ({ templatePath, sourcePath, outputPath, values,
   // 5. Build Directory Project Section
   const directorySheet = workbook.getWorksheet(payload.sheetNames.directory);
   if (directorySheet) {
-    // Logic to ensure "Seven, Project Expense..." exists
-    let exists = false;
-    let sectionSixRow = 0;
-    directorySheet.eachRow((row, rowNumber) => {
-      const text = String(row.getCell(1).value || '').trim();
-      if (text.includes('七、项目经费情况说明') || text.includes('七、 项目经费情况说明')) exists = true;
-      if (text.includes('六、其他相关情况说明') || text.includes('六、 其他相关情况说明')) sectionSixRow = rowNumber;
+    directorySheet.eachRow((row) => {
+      const cell = row.getCell(1);
+      const text = parseCellText(cell.value);
+      if (/^\s*9[.．]/.test(text)) {
+        cell.value = '    9. ' + tableNine(payload.year, payload.subjectLabel);
+      } else if (text) cell.value = text.replace(/…+\s*$/, '').trimEnd();
     });
-
-    if (!exists && sectionSixRow > 0) {
-      const targetRow = directorySheet.getRow(sectionSixRow + 1);
-      targetRow.getCell(1).value = '七、项目经费情况说明';
-      targetRow.commit();
-    }
     applyDirectoryTypography(directorySheet);
   }
 
@@ -1470,7 +1307,44 @@ const fillExcelTemplate = async ({ templatePath, sourcePath, outputPath, values,
     if (payload.coverUnitText) {
       coverSheet.getCell('A9').value = payload.coverUnitText;
     }
+    coverSheet.getCell('A3').value = '上海市普陀区' + payload.year + '年区级' + payload.subjectLabel + '预算';
+    coverSheet.getRow(3).height = 63;
+    coverSheet.getRow(9).height = 48;
     applyCoverTypography(coverSheet);
+  }
+
+  for (const [sheet, area] of [[coverSheet, 'A1:M19'], [directorySheet, 'A1:A' + resolveLastMeaningfulRow(directorySheet)]]) {
+    if (!sheet) failExport('预算模板缺少封面或目录。');
+    sheet.pageSetup = {
+      ...sheet.pageSetup, paperSize: 9, orientation: 'landscape', fitToPage: true,
+      fitToHeight: 1, fitToWidth: 1, horizontalCentered: true, printArea: area
+    };
+    delete sheet.pageSetup.scale;
+  }
+  // LibreOffice cannot scale an over-wide, single-column sheet reliably.
+  // Leave a real margin on each side instead of letting it clip the first glyphs.
+  directorySheet.getColumn(1).width = 100;
+  directorySheet.eachRow((row, n) => {
+    if (n < 4) return;
+    const cell = row.getCell(1);
+    cell.alignment = { horizontal: 'left', vertical: 'middle', shrinkToFit: true };
+  });
+  for (const key of ['functions', 'org', 'glossary', 'other', 'project', 'explanation']) {
+    const sheet = workbook.getWorksheet(payload.sheetNames[key]);
+    if (sheet) sheet.getColumn(1).width = 104;
+  }
+  if (caliber === 'department') {
+    const projectSheet = workbook.getWorksheet(payload.sheetNames.project);
+    if (!projectSheet) failExport('部门预算模板缺少项目章节。');
+    const project = payload.manualTexts.project_title;
+    projectSheet.getCell('A1').value = project ? '项目经费情况说明（' + project + '）' : '项目经费情况说明';
+  }
+
+  const issuer = issuerTitle(payload.unitName, caliber);
+  for (const [key, title] of [['functions', '主要职能'], ['org', '机构设置']]) {
+    const sheet = workbook.getWorksheet(payload.sheetNames[key]);
+    if (!sheet) failExport('模板缺少' + title + '章节。');
+    sheet.getCell('A1').value = issuer + title;
   }
 
   // 7. Manual Texts Block Writing
@@ -1508,6 +1382,7 @@ const fillExcelTemplate = async ({ templatePath, sourcePath, outputPath, values,
     }
   };
 
+  const disclosureLines = new Map();
   const setTextBlock = (sheetName, cellAddr, text, maxRows = 220, options = {}) => {
     const {
       splitSections = false,
@@ -1537,10 +1412,20 @@ const fillExcelTemplate = async ({ templatePath, sourcePath, outputPath, values,
     const baseSpan = resolveMergedSpan(sheet, startRow, startCol);
     const firstWidth = getColumnSpanWidth(sheet, startCol, Math.max(1, baseSpan.cols));
     const charsPerLine = Math.max(12, Math.floor(firstWidth * NARRATIVE_WRAP_WIDTH_FACTOR));
-    const physicalLines = wrapTextToPhysicalLines(formattedText, charsPerLine);
-    const useMergedLayout = !forceLineLayout && baseSpan.cols === 1 && baseSpan.rows > 1;
+    const paragraphs = splitSections
+      ? formattedText.split('\n').map(line => wrapTextToPhysicalLines(line, charsPerLine)) : null;
+    const physicalLines = paragraphs ? paragraphs.flat() : wrapTextToPhysicalLines(formattedText, charsPerLine);
+    if (physicalLines.length > maxRows) failExport('说明篇幅超出模板容量，无法完整显示。', { sheetName, maxRows });
+    // LibreOffice can auto-scale an entire sheet to fit a single long
+    // paragraph in a vertical merge, ignoring wrapText (12 pt -> 3.5 pt).
+    // Only merge short hard lines; soft-wrapped lines get real separate rows.
+    const fitsWithoutWrapping = formattedText.split(/\r?\n/)
+      .every(line => estimateTextUnits(line) <= charsPerLine);
+    const useMergedLayout = !forceLineLayout && fitsWithoutWrapping
+      && baseSpan.cols === 1 && baseSpan.rows > 1 && physicalLines.length <= 14;
 
     if (!useMergedLayout) {
+      if (splitSections) disclosureLines.set(sheetName, paragraphs);
       const mergeRef = findMergedRangeRef(sheet, startRow, startCol);
       if (mergeRef) {
         try {
@@ -1564,7 +1449,7 @@ const fillExcelTemplate = async ({ templatePath, sourcePath, outputPath, values,
       }
 
       const clearStart = startRow + writeCount;
-      const clearEnd = Math.min(sheet.actualRowCount, startRow + maxRows - 1);
+      const clearEnd = sheet.rowCount;
       for (let rowNo = clearStart; rowNo <= clearEnd; rowNo += 1) {
         const cell = sheet.getRow(rowNo).getCell(startCol);
         if (cell.value !== null && cell.value !== undefined) {
@@ -1604,7 +1489,7 @@ const fillExcelTemplate = async ({ templatePath, sourcePath, outputPath, values,
       sheet.getRow(rowNo).height = lineHeight;
     }
 
-    const clearEnd = Math.min(sheet.actualRowCount, startRow + maxRows - 1);
+    const clearEnd = sheet.rowCount;
     for (let rowNo = endRow + 1; rowNo <= clearEnd; rowNo += 1) {
       const cell = sheet.getRow(rowNo).getCell(startCol);
       if (cell.value !== null && cell.value !== undefined) {
@@ -1644,7 +1529,7 @@ const fillExcelTemplate = async ({ templatePath, sourcePath, outputPath, values,
     const baseSpan = resolveMergedSpan(sheet, startRow, startCol);
     const baseCols = Math.max(1, baseSpan.cols);
     const firstWidth = getColumnSpanWidth(sheet, startCol, baseCols);
-    const charsPerLine = Math.max(12, Math.floor(firstWidth * 0.9));
+    const charsPerLine = Math.max(12, Math.floor(firstWidth * EXPLANATION_WRAP_WIDTH_FACTOR));
 
     const mergeRef = findMergedRangeRef(sheet, startRow, startCol);
     if (mergeRef) {
@@ -1660,6 +1545,13 @@ const fillExcelTemplate = async ({ templatePath, sourcePath, outputPath, values,
 
     const writeBlockToRow = (text, isParagraph) => {
       const cellText = isParagraph ? text : (text.startsWith(FIRST_LINE_INDENT) ? text : `${FIRST_LINE_INDENT}${text}`);
+      if (estimateTextUnits(cellText) > charsPerLine * 8 || cellText.split('\n').length > 8) {
+        const parts = wrapTextToPhysicalLines(cellText, charsPerLine);
+        for (let offset = 0; offset < parts.length; offset += 5) {
+          writeBlockToRow(parts.slice(offset, offset + 5).join('\n'), true);
+        }
+        return;
+      }
       if (baseCols > 1) {
         try {
           sheet.mergeCells(currentRow, startCol, currentRow, startCol + baseCols - 1);
@@ -1676,7 +1568,7 @@ const fillExcelTemplate = async ({ templatePath, sourcePath, outputPath, values,
       adjustRowHeight(sheet.getRow(currentRow), cellText, {
         charsPerLine: Math.floor(charsPerLine * 0.95),
         minHeight: 24,
-        maxHeight: 1200,
+        maxHeight: 390,
         respectExistingHeight: false,
         lineHeight: 18
       });
@@ -1691,7 +1583,7 @@ const fillExcelTemplate = async ({ templatePath, sourcePath, outputPath, values,
       writeBlockToRow(item, false);
     }
 
-    const clearEnd = Math.min(sheet.actualRowCount || sheet.rowCount || currentRow, currentRow + 200);
+    const clearEnd = sheet.rowCount;
     for (let rowNo = currentRow; rowNo <= clearEnd; rowNo += 1) {
       if (baseCols > 1) {
         try {
@@ -1781,43 +1673,25 @@ const fillExcelTemplate = async ({ templatePath, sourcePath, outputPath, values,
     applyNarrativeTitleAlignment(sheet);
   });
 
-  // 8. Unit Name Replacement Globally
-  workbook.eachSheet((sheet) => {
-    sheet.eachRow((row) => {
-      row.eachCell((cell) => {
-        if (typeof cell.value !== 'string') return;
-        let val = cell.value;
-        val = val.replace(/XX(?:（单位）|\(单位\)|（部门）|\(部门\))?项目经费情况说明/g, '项目经费情况说明');
-        if (payload.unitName) {
-          val = val.replace(/XX（单位）/g, payload.unitName)
-            .replace(/XX\(单位\)/g, payload.unitName)
-            .replace(/XX（部门）/g, payload.unitName)
-            .replace(/XX\(部门\)/g, payload.unitName);
-        }
-        if (val !== cell.value) cell.value = val;
-      });
-    });
-  });
-
-  const fiscalGrantSheetName = payload.caliber === 'department'
-    ? '部门财政拨款收支总表'
-    : '单位财政拨款收支总表';
-  const fiscalGrantSheet = workbook.getWorksheet(fiscalGrantSheetName);
-  if (fiscalGrantSheet) {
-    removeDuplicateFiscalTotalRows(fiscalGrantSheet);
-  }
-
-  payload.tableSheets.forEach((sheetName) => {
-    const tableSheet = workbook.getWorksheet(sheetName);
-    if (!tableSheet) return;
-    normalizeTableSheetLayout(tableSheet);
-    removeBudgetFormLabels(tableSheet);
+  // Names were written only to template headings. Never rewrite a source
+  // cell or a free-text supplement to hide a leftover XX placeholder.
+  payload.tableSheets.forEach((sheetName, idx) => {
+    normalizeTableSheetLayout(workbook.getWorksheet(sheetName), { endRowOverride: tables[idx].end });
   });
 
   // 10. Empty Table Notes
+  for (const i of [4, 7]) {
+    if (!tables[i].empty) continue;
+    const sheet = workbook.getWorksheet(payload.tableSheets[i]);
+    const text = i === 4 ? '一般公共预算财政拨款' : '一般公共预算财政拨款基本支出';
+    const cols = i === 4 ? 7 : 6;
+    normalizeEmptyCodeTableLayout(sheet, { colCount: cols, totalLabelMergeCols: cols - 3 });
+    setEmptyTableNote(sheet, '注：本' + payload.subjectLabel + payload.year + '年无' + text + '安排，故本表为空表。',
+      cols, { preferLastTotalRow: true, pruneAfterNote: true, outsideTable: true });
+  }
   // Government Fund
   const govSheet = workbook.getWorksheet(payload.sheetNames.tableGovFund);
-  if (govSheet && isTableEmpty(govSheet, [5, 6, 7])) { // Approx cols check
+  if (tables[5].empty) {
     cleanupEmptyCodeTableRows(govSheet);
     normalizeEmptyCodeTableLayout(govSheet);
     setEmptyTableNote(
@@ -1830,7 +1704,7 @@ const fillExcelTemplate = async ({ templatePath, sourcePath, outputPath, values,
 
   // Capital Fund
   const capSheet = workbook.getWorksheet(payload.sheetNames.tableCapital);
-  if (capSheet && isTableEmpty(capSheet, [5, 6, 7])) {
+  if (tables[6].empty) {
     cleanupEmptyCodeTableRows(capSheet);
     normalizeEmptyCodeTableLayout(capSheet);
     setEmptyTableNote(
@@ -1843,8 +1717,8 @@ const fillExcelTemplate = async ({ templatePath, sourcePath, outputPath, values,
 
   // Three Public
   const threePublicSheet = workbook.getWorksheet(payload.sheetNames.tableThreePublic);
-  if (threePublicSheet && isTableEmpty(threePublicSheet, [1, 2, 3, 4, 5, 6])) {
-    setEmptyTableNote(threePublicSheet, `注:本${payload.subjectLabel}${payload.year}年无“三公”经费和机关运行经费预算，故本表为空表。`);
+  if (tables[8].empty) {
+    setEmptyTableNote(threePublicSheet, `注:本${payload.subjectLabel}${payload.year}年无“三公”经费和机关运行经费预算，故本表为空表。`, 7, { afterData: true, outsideTable: true });
   }
 
   [
@@ -1855,17 +1729,37 @@ const fillExcelTemplate = async ({ templatePath, sourcePath, outputPath, values,
     payload.sheetNames.project,
     payload.sheetNames.explanation
   ].forEach((sheetName) => {
-    normalizeNarrativeSheetLayout(workbook.getWorksheet(sheetName), { minLastRow: 3 });
+    const s = workbook.getWorksheet(sheetName);
+    if (!s) return;
+    s.getCell('A1').alignment = { ...s.getCell('A1').alignment, shrinkToFit: true };
+    s.getRow(1).height = 35;
+    normalizeNarrativeSheetLayout(s, { minLastRow: 3 });
+    if (disclosureLines.has(sheetName)) {
+      paginateDisclosure(s, disclosureLines.get(sheetName),
+        sheetName === payload.sheetNames.other ? disclosureHeadings(payload.year) : projectHeadings);
+    }
   });
 
   enforceBudgetExplanationTitleCenter(workbook);
 
-  // Save
+  workbook.eachSheet((sheet) => {
+    sheet.eachRow((row) => row.eachCell((cell) => {
+      if (cell.master !== cell) return;
+      if (cell.formula || /(?:[xX]{2,}|[xX],[xX]{3}|待填写|#REF!|#DIV\/0!)/.test(parseCellText(cell.value))) {
+        failExport('工作簿含模板残留或未核实的公式。', { sheet: sheet.name, address: cell.address });
+      }
+    }));
+    // A template-local "page 1" reset would number every sheet 1.
+    delete sheet.pageSetup.firstPageNumber;
+    sheet.headerFooter = {};
+  });
   await workbook.xlsx.writeFile(outputPath);
+  return { identity, templateSha };
 };
 
 module.exports = { fillExcelTemplate };
 module.exports.__private = {
+  paginateDisclosure,
   buildPayload,
   buildProjectExpenseBlock,
   insertSectionParagraphBreaks,

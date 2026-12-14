@@ -157,6 +157,10 @@ const SearchableSelect: React.FC<SearchableSelectProps> = ({
 
 export const FileUpload: React.FC<FileUploadProps> = ({ onUploadComplete, onError }) => {
   const { user } = useAuth();
+  const [selectedCaliber, setCaliber] = useState<'unit' | 'department'>('unit');
+  const [budgetDepartmentId, setBudgetDepartmentId] = useState<string | null>(user?.budget_department_id || null);
+  const caliber = budgetDepartmentId ? 'department' : selectedCaliber;
+  const [fileError, setFileError] = useState('');
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [year, setYear] = useState(new Date().getFullYear());
@@ -197,15 +201,16 @@ export const FileUpload: React.FC<FileUploadProps> = ({ onUploadComplete, onErro
               name: String(unit?.name || '').trim(),
               department_id: unit?.department_id ? String(unit.department_id).trim() : null,
               department_name: unit?.department_name ? String(unit.department_name).trim() : null
-            })).filter((unit) => unit.id)
+            })).filter((unit: Unit) => unit.id)
           : [];
         const loadedDepartments: DepartmentOption[] = Array.isArray(scopeResponse?.departments)
           ? scopeResponse.departments.map((department: any) => ({
               id: String(department?.id || '').trim(),
               name: String(department?.name || '').trim()
-            })).filter((department) => department.id)
+            })).filter((department: DepartmentOption) => department.id)
           : [];
 
+        setBudgetDepartmentId(scopeResponse?.budget_department_id || null);
         setUnits(loadedUnits);
         setDepartments(loadedDepartments);
 
@@ -249,7 +254,7 @@ export const FileUpload: React.FC<FileUploadProps> = ({ onUploadComplete, onErro
     };
 
     void loadScopeOptions();
-  }, [needsScopeSelection, user?.id, user?.department_id, user?.unit_id, managedUnitIds.join(',')]);
+  }, [needsScopeSelection, user?.id, user?.department_id, user?.budget_department_id, user?.unit_id, managedUnitIds.join(',')]);
 
   useEffect(() => {
     if (!needsScopeSelection) return;
@@ -313,7 +318,15 @@ export const FileUpload: React.FC<FileUploadProps> = ({ onUploadComplete, onErro
 
   const onDrop = useCallback(
     async (acceptedFiles: File[]) => {
-      if (acceptedFiles.length === 0) return;
+      if (acceptedFiles.length === 0) {
+        setFileError('请一次上传一个 .xlsx 主表，不支持 .xls、草案附表或压缩包。');
+        return;
+      }
+      setFileError('');
+      if (caliber === 'unit' && needsScopeSelection && !selectedUnitId) {
+        setFileError('请明确选择预算单位，部门汇总请切换口径。');
+        return;
+      }
 
       if (!hasBudgetCreatePermission) {
         onError('当前账号没有预算报告创建权限');
@@ -322,8 +335,8 @@ export const FileUpload: React.FC<FileUploadProps> = ({ onUploadComplete, onErro
 
       const file = acceptedFiles[0];
       const lowerName = file.name.toLowerCase();
-      if (!(lowerName.endsWith('.xlsx') || lowerName.endsWith('.xls'))) {
-        onError('只支持 .xls/.xlsx 格式的Excel文件');
+      if (!lowerName.endsWith('.xlsx')) {
+        onError('只支持 .xlsx 格式的Excel文件');
         return;
       }
 
@@ -336,15 +349,15 @@ export const FileUpload: React.FC<FileUploadProps> = ({ onUploadComplete, onErro
       setUploadProgress(0);
       setUploadProgress(30);
 
-      const unitIdToUse = needsScopeSelection ? selectedUnitId : undefined;
+      const unitIdToUse = needsScopeSelection && caliber === 'unit' ? selectedUnitId : undefined;
       const departmentIdToUse = needsScopeSelection ? selectedDepartmentId : undefined;
 
       let uploadResponse: any;
       try {
-        uploadResponse = await apiClient.uploadFile(file, year, unitIdToUse, departmentIdToUse);
+        uploadResponse = await apiClient.uploadFile(file, year, unitIdToUse, departmentIdToUse, caliber);
       } catch (uploadError: any) {
         console.error('Upload request failed:', uploadError);
-        onError(extractApiErrorMessage(uploadError, '上传失败,请重试'));
+        setFileError(extractApiErrorMessage(uploadError, '上传失败，请重试。'));
         setIsUploading(false);
         setUploadProgress(0);
         return;
@@ -353,7 +366,7 @@ export const FileUpload: React.FC<FileUploadProps> = ({ onUploadComplete, onErro
       setUploadProgress(60);
 
       try {
-        const parseResponse = await apiClient.parseUpload(uploadResponse.upload_id);
+        const parseResponse = uploadResponse.draft_id ? uploadResponse : await apiClient.parseUpload(uploadResponse.upload_id);
         setUploadProgress(100);
         setTimeout(() => {
           onUploadComplete(parseResponse.draft_id);
@@ -370,6 +383,7 @@ export const FileUpload: React.FC<FileUploadProps> = ({ onUploadComplete, onErro
     },
     [
       year,
+      caliber,
       selectedDepartmentId,
       selectedUnitId,
       needsScopeSelection,
@@ -383,7 +397,7 @@ export const FileUpload: React.FC<FileUploadProps> = ({ onUploadComplete, onErro
     onDrop,
     accept: {
       'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': ['.xlsx'],
-      'application/vnd.ms-excel': ['.xls'],
+
     },
     multiple: false,
     disabled: isUploading,
@@ -391,12 +405,25 @@ export const FileUpload: React.FC<FileUploadProps> = ({ onUploadComplete, onErro
 
   return (
     <div className="space-y-4">
+      {budgetDepartmentId && (
+        <div className="rounded-md bg-blue-50 p-3 text-sm text-blue-800">
+          <strong>部门汇总预算 · 3 系列查询表</strong>
+          <p className="mt-1">{departments.find(d => d.id === budgetDepartmentId)?.name || '正在核对部门授权'} · 不含本级和下属单位</p>
+        </div>
+      )}
+      {isAdminLike && <label className="block text-sm font-medium text-slate-700">预算口径
+        <select className="block mt-1 w-full rounded-md border border-slate-300 p-2" disabled={isUploading}
+          value={caliber} onChange={e => { setCaliber(e.target.value === 'department' ? 'department' : 'unit'); setFileError(''); }}>
+          <option value="unit">单位预算（含本级、本部） · 2 系列表</option>
+          <option value="department">部门汇总预算 · 3 系列查询表</option>
+        </select>
+      </label>}
       <div>
         <label className="block text-sm font-medium text-gray-700 mb-2">年度</label>
         <input
           type="number"
           value={year}
-          onChange={(e) => setYear(Number(e.target.value))}
+          onChange={(e) => { setYear(Number(e.target.value)); setFileError(''); }}
           className="w-full px-3 py-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500"
           disabled={isUploading}
           min={2020}
@@ -410,12 +437,12 @@ export const FileUpload: React.FC<FileUploadProps> = ({ onUploadComplete, onErro
             <div className="w-full px-3 py-2 border border-gray-300 rounded-md bg-gray-50 text-gray-500">
               加载部门和单位列表中...
             </div>
-          ) : units.length === 0 ? (
+          ) : (caliber === 'unit' ? units.length === 0 : departments.length === 0) ? (
             <div className="w-full px-3 py-3 border border-amber-300 rounded-md bg-amber-50 text-amber-700 text-sm">
-              <p className="font-medium">暂无可用单位</p>
-              <p className="text-xs mt-1">请先在管理后台创建部门和单位后再上传文件</p>
+              <p className="font-medium">{budgetDepartmentId ? '无法核实部门授权，请重新登录或联系管理员' : '暂无可用单位'}</p>
+              {!budgetDepartmentId && <p className="text-xs mt-1">请先在管理后台创建部门和单位后再上传文件</p>}
             </div>
-          ) : (
+          ) : budgetDepartmentId ? null : (
             <>
               <div>
                 <label className="block text-sm font-medium text-gray-700 mb-2">
@@ -438,8 +465,8 @@ export const FileUpload: React.FC<FileUploadProps> = ({ onUploadComplete, onErro
                 />
               </div>
 
-              <div>
-                <label className="block text-sm font-medium text-gray-700 mb-2">选择单位（可选）</label>
+              {caliber === 'unit' && <div>
+                <label className="block text-sm font-medium text-gray-700 mb-2">选择预算单位（必选）</label>
                 <SearchableSelect
                   value={selectedUnitId}
                   options={unitsInSelectedDepartment.map((unit) => ({
@@ -448,20 +475,20 @@ export const FileUpload: React.FC<FileUploadProps> = ({ onUploadComplete, onErro
                     keywords: `${unit.department_name || ''}`
                   }))}
                   onChange={(unitId) => setSelectedUnitId(unitId)}
-                  placeholder={selectedDepartmentId ? '输入单位名称模糊搜索（可留空）' : '请先选择部门'}
+                  placeholder={selectedDepartmentId ? '输入单位全称或关键词' : '请先选择部门'}
                   disabled={isUploading || !selectedDepartmentId}
                   allowEmpty
-                  emptyLabel="不选择单位（按部门口径）"
+                  emptyLabel="清除单位"
                 />
-              </div>
+              </div>}
 
-              {selectedDepartmentId && !selectedUnitId && (
+              {caliber === 'department' && selectedDepartmentId && (
                 <div className="w-full px-3 py-2 border border-blue-200 rounded-md bg-blue-50 text-blue-700 text-xs">
-                  当前未选择单位，将按部门口径自动匹配模板并开始填报。
+                  该报告按部门汇总，不会覆盖本级或下属单位的预算。
                 </div>
               )}
 
-              {selectedDepartmentId && unitsInSelectedDepartment.length === 0 && (
+              {caliber === 'unit' && selectedDepartmentId && unitsInSelectedDepartment.length === 0 && (
                 <div className="w-full px-3 py-2 border border-amber-300 rounded-md bg-amber-50 text-amber-700 text-xs">
                   当前部门下暂无单位，请先在管理后台补充单位。
                 </div>
@@ -479,7 +506,7 @@ export const FileUpload: React.FC<FileUploadProps> = ({ onUploadComplete, onErro
           ${isUploading ? 'opacity-50 cursor-not-allowed' : ''}
         `}
       >
-        <input {...getInputProps()} />
+        <input key={[year, caliber, selectedDepartmentId, selectedUnitId, !!fileError].join(":")} {...getInputProps()} />
         <div className="space-y-2">
           <svg
             className="mx-auto h-12 w-12 text-gray-400"
@@ -499,12 +526,13 @@ export const FileUpload: React.FC<FileUploadProps> = ({ onUploadComplete, onErro
           ) : (
             <>
               <p className="text-gray-600">拖拽Excel文件到此处,或点击选择文件</p>
-              <p className="text-sm text-gray-500">仅支持 .xls/.xlsx 格式</p>
+              <p className="text-sm text-gray-500">仅支持 .xlsx 格式</p>
             </>
           )}
         </div>
       </div>
 
+      {fileError && <div role="alert" className="rounded-md bg-red-50 p-4 text-red-800">{fileError}</div>}
       {isUploading && (
         <div className="space-y-2">
           <div className="flex justify-between text-sm text-gray-600">
