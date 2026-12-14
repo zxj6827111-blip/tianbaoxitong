@@ -8,6 +8,9 @@ interface BudgetTableMeta {
   title: string;
   sheet_name: string | null;
   status: 'READY' | 'MISSING' | string;
+  source_status?: string;
+  source_unit?: string;
+  source_name?: string;
   row_count: number;
   col_count: number;
 }
@@ -55,11 +58,11 @@ const statusClass = (status: string) => {
 const getColWidths = (key: string, colCount: number): string[] => {
   if (['income_summary', 'expenditure_summary', 'general_budget', 'gov_fund_budget', 'capital_budget'].includes(key)) {
     // Standard code table: 3 codes + 1 name + nums
-    return ['w-12', 'w-12', 'w-12', 'min-w-[240px]', ...Array(colCount - 4).fill('w-28')];
+    return ['w-12', 'w-12', 'w-12', 'min-w-[240px]', ...Array(Math.max(colCount - 4, 0)).fill('w-28')];
   }
   if (key === 'basic_expenditure') {
     // 2 codes + 1 name + nums
-    return ['w-12', 'w-12', 'min-w-[240px]', ...Array(colCount - 3).fill('w-28')];
+    return ['w-12', 'w-12', 'min-w-[240px]', ...Array(Math.max(colCount - 3, 0)).fill('w-28')];
   }
   if (key === 'fiscal_grant_summary') {
     // Complex mixed content
@@ -190,7 +193,7 @@ export const BudgetTablesViewer: React.FC<BudgetTablesViewerProps> = ({ draftId,
 
     // 1. Try to build a structured view using robust logic
     const inferredKey = inferTableKey(selectedTable.title);
-    const structured = buildStructuredView(inferredKey, selectedTable.rows);
+    const structured = selectedTable.source_status ? null : buildStructuredView(inferredKey, selectedTable.rows);
 
     if (structured) {
       return {
@@ -204,7 +207,7 @@ export const BudgetTablesViewer: React.FC<BudgetTablesViewerProps> = ({ draftId,
     // 2. Fallback to generic simple view
     return {
       view: null,
-      displayRows: selectedTable.rows.slice(0, 100), // Safety limit for raw fallback
+      displayRows: selectedTable.rows,
       colWidths: Array(selectedTable.col_count).fill('auto'),
       isStructured: false
     };
@@ -216,7 +219,7 @@ export const BudgetTablesViewer: React.FC<BudgetTablesViewerProps> = ({ draftId,
         <div className="flex items-center justify-between gap-3">
           <div>
             <div>预算表目录共 {stats.total || 9} 张，已识别 {stats.ready} 张，缺失 {stats.missing} 张。</div>
-            <div className="mt-1">第5部分只用于核对预算表，不在此填写“财政拨款支出主要内容”。</div>
+            <div className="mt-1">请核对工作表和金额；原件中的合法空表与缺表分开标记。</div>
           </div>
           <button
             type="button"
@@ -263,7 +266,7 @@ export const BudgetTablesViewer: React.FC<BudgetTablesViewerProps> = ({ draftId,
             </div>
           ) : (
             <div className="text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-md px-3 py-2">
-              当前9张预算表均已识别，无需处理。
+              九张表结构已识别，请另行核对金额和补录。
             </div>
           )}
         </div>
@@ -296,7 +299,7 @@ export const BudgetTablesViewer: React.FC<BudgetTablesViewerProps> = ({ draftId,
                   <div className={`text-sm ${active ? 'font-medium text-brand-700' : 'text-slate-700'}`}>{table.title}</div>
                   <div className="mt-1 flex items-center justify-between gap-2 text-xs">
                     <span className={`inline-flex items-center rounded-full border px-2 py-0.5 ${statusClass(table.status)}`}>
-                      {table.status === 'READY' ? '已识别' : '缺失'}
+                      {table.status !== 'READY' ? '缺失' : table.source_status === 'empty' ? '已核实空表' : table.source_status === 'verified' ? '金额已核验' : '已识别'}
                     </span>
                     <span className="text-slate-500">{table.row_count} x {table.col_count}</span>
                   </div>
@@ -328,14 +331,15 @@ export const BudgetTablesViewer: React.FC<BudgetTablesViewerProps> = ({ draftId,
 
                 {/* Information Bar - Dept Name and Unit */}
                 <div className="w-full flex items-center justify-between text-sm font-medium text-slate-700 px-1">
-                  <div>{view?.meta.orgLabel || '编制部门'}：{view?.meta.orgValue || '-'}</div>
-                  <div>单位：{view?.meta.unitValue || '元'}</div>
+                  <div>{view?.meta.orgLabel || (selectedTable.title.includes('年单位') ? '编制单位' : '编制部门')}：{selectedTable.source_name || view?.meta.orgValue || '-'}</div>
+                  <div>单位：{selectedTable.source_unit || view?.meta.unitValue || '未核实'}</div>
                 </div>
               </div>
 
               {/* Enhanced Table Display */}
               <div className="overflow-auto rounded-sm border border-slate-700 shadow-sm max-h-[700px] bg-white">
                 <table className="min-w-full text-xs text-slate-800 border-collapse">
+                  <caption className="text-left text-xs text-slate-500">{selectedTable.sheet_name}</caption>
                   {/* Column Grouping for widths */}
                   <colgroup>
                     {colWidths.length > 0 ? (

@@ -1,0 +1,71 @@
+name: Report CI
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Build and test (Node 22, PostgreSQL 16)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: report_runner
+          POSTGRES_PASSWORD: ephemeral-ci-only
+          POSTGRES_DB: report_ci_test
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U report_runner -d report_ci_test"
+          --health-interval 5s --health-timeout 5s --health-retries 15
+    steps:
+      - name: Check out program and synthetic fixtures only
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /src/
+            /db/
+            /tests/
+            /ui/
+            /templates/shanghai_v1.html
+            /templates/excel/department_budget_template.xlsx
+            /templates/excel/unit_budget_template.xlsx
+            /scripts/check_mojibake_source.js
+            /scripts/ui/screenshot.js
+            /scripts/gen_sample_unit_xlsx.js
+            /scripts/gen_history_sample_xlsx.js
+            /package-lock.json
+            /package.json
+            /jest.config.js
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+      - name: Install locked dependencies
+        run: npm ci --ignore-scripts --no-fund --no-audit
+      - name: Compile user interface
+        run: npm run ui:build
+      - name: Install matching headless Chromium for the UI smoke test
+        run: node_modules/.bin/playwright install chromium --with-deps --only-shell
+      - name: Migrate a disposable database
+        env:
+          DATABASE_URL: postgresql://report_runner:ephemeral-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/report_ci_test
+        run: npm run db:migrate
+      - name: Check encoding and run the complete public test suite
+        env:
+          NODE_ENV: test
+          TEST_DATABASE_URL: postgresql://report_runner:ephemeral-ci-only@127.0.0.1:${{ job.services.postgres.ports[5432] }}/report_ci_test
+          REQUEST_LOG: 'off'
+          NODE_OPTIONS: '--experimental-vm-modules'
+        run: |
+          npm test -- --ci --testTimeout=45000 > "$RUNNER_TEMP/report-jest.log" 2>&1 || {
+            grep -A 30 '^FAIL' "$RUNNER_TEMP/report-jest.log" || true
+            tail -n 60 "$RUNNER_TEMP/report-jest.log"
+            exit 1
+          }
+          tail -n 10 "$RUNNER_TEMP/report-jest.log"

@@ -1,9 +1,11 @@
+import { FinalEntry } from '../components/workbench/FinalEntry';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { FileUpload } from '../components/workbench/FileUpload';
 import { InputFieldKey, ManualInputsForm, ManualFormSection } from '../components/workbench/ManualInputsForm';
 import { BudgetExplanationComposer } from '../components/workbench/BudgetExplanationComposer';
+import { BudgetWorkflow } from '../components/workbench/BudgetWorkflow';
 import { BudgetTablesViewer } from '../components/workbench/BudgetTablesViewer';
 import { OtherRelatedComposer } from '../components/workbench/OtherRelatedComposer';
 import { ValidationPanel } from '../components/workbench/ValidationPanel';
@@ -12,6 +14,7 @@ import { useToast } from '../hooks/use-toast';
 import { ToastContainer } from '../components/ui/Toast';
 import {
   AlertTriangle,
+  BarChart3,
   CheckCircle,
   Circle,
   Eye,
@@ -64,6 +67,7 @@ interface DraftMeta {
 }
 
 interface RecentDraft {
+  verified_budget?: boolean;
   id: string;
   unit_id: string;
   unit_name?: string | null;
@@ -199,7 +203,6 @@ const DIRECTORY_STEPS: DirectoryStepItem[] = [
   }
 ];
 
-const LAST_DRAFT_KEY = 'last_draft_id';
 const isUsableDraftId = (value: unknown): value is string => {
   return typeof value === 'string' && value.trim().length > 0 && value !== 'NaN';
 };
@@ -454,11 +457,13 @@ const didInputsPersist = (expectedInputs: ManualInput[], actualInputs: ManualInp
 
 export const WorkbenchPage: React.FC = () => {
   const { user, logout } = useAuth();
+  const LAST_DRAFT_KEY = ['last_draft_id', user?.id, user?.budget_department_id || 'unit'].join(':');
   const navigate = useNavigate();
   const toast = useToast();
 
   const [stage, setStage] = useState<WorkflowStage>('entry');
-  const [uploadMode, setUploadMode] = useState<UploadMode>('normal');
+  const [budgetDetail, setBudgetDetail] = useState<React.ComponentProps<typeof BudgetWorkflow>['initial'] | null>(null);
+  const [, setUploadMode] = useState<UploadMode>('normal');
   const [currentStep, setCurrentStep] = useState<DirectoryStepKey>('section_main_functions');
   const [draftId, setDraftId] = useState<string | null>(null);
   const [draftMeta, setDraftMeta] = useState<DraftMeta | null>(null);
@@ -474,6 +479,7 @@ export const WorkbenchPage: React.FC = () => {
   const [budgetTableStats, setBudgetTableStats] = useState({ loaded: false, total: 0, ready: 0, missing: 0 });
   const [issues, setIssues] = useState<ValidationIssue[]>([]);
   const [previewReady, setPreviewReady] = useState(false);
+  const [previewId, setPreviewId] = useState('');
   const [previewBlobUrl, setPreviewBlobUrl] = useState<string | null>(null);
   const [previewInfo, setPreviewInfo] = useState<{ page_count: number; blank_pages: number[] } | null>(null);
   const [previewErrorText, setPreviewErrorText] = useState<string | null>(null);
@@ -669,6 +675,7 @@ export const WorkbenchPage: React.FC = () => {
       setLoadingDraftContext(true);
       const response = await apiClient.getDraft(targetDraftId);
       const meta: DraftMeta = response.draft;
+      setBudgetDetail(response.budget ? response : null);
 
       setDraftId(String(meta.id));
       setDraftMeta(meta);
@@ -708,7 +715,7 @@ export const WorkbenchPage: React.FC = () => {
     } finally {
       setLoadingDraftContext(false);
     }
-  }, [previewBlobUrl, toast.error, toast.success]);
+  }, [previewBlobUrl, toast.error, toast.success, LAST_DRAFT_KEY]);
 
   const handleDeleteDraft = useCallback(async (targetDraft: RecentDraft) => {
     const targetDraftId = String(targetDraft.id || '');
@@ -742,7 +749,7 @@ export const WorkbenchPage: React.FC = () => {
     } finally {
       setDeletingDraftId((prev) => (prev === targetDraftId ? null : prev));
     }
-  }, [toast.error, toast.success]);
+  }, [toast.error, toast.success, LAST_DRAFT_KEY]);
 
   useEffect(() => {
     if (stage === 'entry') {
@@ -763,7 +770,7 @@ export const WorkbenchPage: React.FC = () => {
 
     // Refresh should recover the last active draft even if it is outside "recent N" list.
     void loadDraftContext(lastDraftId, { silentSuccessToast: true });
-  }, [stage, loadDraftContext]);
+  }, [stage, loadDraftContext, LAST_DRAFT_KEY]);
 
   useEffect(() => {
     if (stage === 'directory' && (currentStep === 'preview_review' || currentStep === 'download_export') && draftId) {
@@ -833,43 +840,8 @@ export const WorkbenchPage: React.FC = () => {
   };
 
   const handleUploadComplete = async (newDraftId: string) => {
-    try {
-      if (uploadMode === 'copy_previous') {
-        const sourceResp = await apiClient.listCopySources(newDraftId);
-        const sources = sourceResp?.sources || [];
-
-        if (sources.length > 0) {
-          const source = sources[0];
-          const response = await apiClient.copyPreviousDraftFromSource(newDraftId, {
-            source_draft_id: source.id
-          });
-          const copiedManualCount = Number(response?.copied_manual_inputs || 0);
-          const copiedLineItemsCount = Number(response?.copied_line_items || 0);
-          if (sources.length > 1) {
-            toast.info(`发现 ${sources.length} 份上期草稿，已按最近更新自动复制。`);
-          }
-          if (copiedManualCount > 0 || copiedLineItemsCount > 0) {
-            toast.success(`已复制上期草稿内容（补录 ${copiedManualCount} 项，预算表原因 ${copiedLineItemsCount} 项）`);
-          } else {
-            toast.info('已创建草稿，但上期无可复制内容');
-          }
-        } else {
-          toast.info('未找到上期草稿，已进入当前草稿继续填报');
-        }
-      } else {
-        toast.success('文件上传并解析成功');
-      }
-    } catch (error: any) {
-      const errorCode = error?.response?.data?.code;
-      if (errorCode === 'PREVIOUS_DRAFT_NOT_FOUND') {
-        toast.info('未找到上期草稿，已进入当前草稿继续填报');
-      } else {
-        toast.error('复制上期内容失败，已进入当前草稿');
-      }
-    } finally {
-      setUploadMode('normal');
-      await loadDraftContext(newDraftId);
-    }
+    setUploadMode('normal');
+    await loadDraftContext(newDraftId);
   };
 
   const handleUploadError = (error: string) => {
@@ -953,10 +925,11 @@ export const WorkbenchPage: React.FC = () => {
     }
   }, [draftId, toast.error, toast.info]);
 
-  const loadPreviewBlob = useCallback(async (targetDraftId: string) => {
+  const loadPreviewBlob = useCallback(async (targetDraftId: string, batch: string) => {
     setIsLoadingPreviewFile(true);
     try {
-      const blob = await apiClient.getDraftPreviewPdfBlob(targetDraftId);
+      const blob = await apiClient.getDraftPreviewPdfBlob(targetDraftId, batch);
+      setPreviewId(batch);
       setPreviewBlobUrl((prev) => {
         if (prev) {
           URL.revokeObjectURL(prev);
@@ -998,7 +971,7 @@ export const WorkbenchPage: React.FC = () => {
       });
       setPreviewInfo(response?.preflight || null);
       setDownloadedFlags({ pdf: false, excel: false });
-      await loadPreviewBlob(draftId);
+      await loadPreviewBlob(draftId, response.preview_id);
       toast.success('预览生成成功，请在页面中检查版式。');
     } catch (error: any) {
       const backendMessage = error?.response?.data?.message;
@@ -1028,31 +1001,22 @@ export const WorkbenchPage: React.FC = () => {
   const handleDownloadPreviewPdf = useCallback(async () => {
     if (!draftId) return;
     try {
-      await apiClient.downloadDraftPreviewPdf(draftId);
+      await apiClient.downloadDraftPreviewPdf(draftId, previewId);
       setDownloadedFlags((prev) => ({ ...prev, pdf: true }));
     } catch (error) {
       toast.error('下载预览PDF失败，请重试');
     }
-  }, [draftId, toast.error]);
+  }, [draftId, previewId, toast.error]);
 
   const handleDownloadPreviewExcel = useCallback(async () => {
     if (!draftId) return;
     try {
-      await apiClient.downloadDraftPreviewExcel(draftId);
+      await apiClient.downloadDraftPreviewExcel(draftId, previewId);
       setDownloadedFlags((prev) => ({ ...prev, excel: true }));
     } catch (error) {
       toast.error('下载预览Excel失败，请重试');
     }
-  }, [draftId, toast.error]);
-
-  useEffect(() => {
-    if (stage !== 'directory' || !draftId) {
-      return;
-    }
-    void loadPreviewBlob(draftId).catch(() => {
-      toast.error('读取已有预览失败，请重新生成预览。');
-    });
-  }, [stage, draftId, loadPreviewBlob, toast.error]);
+  }, [draftId, previewId, toast.error]);
 
   const handleBudgetLineItemStatsChange = useCallback((stats: { total: number; required: number; missing: number }) => {
     setLineItemStats((prev) => {
@@ -1194,9 +1158,9 @@ export const WorkbenchPage: React.FC = () => {
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div className="lg:col-span-2 bg-white rounded-xl border border-slate-200 shadow-sm p-6 space-y-5">
           <h2 className="text-xl font-bold text-slate-900">请选择填报任务</h2>
-          <p className="text-sm text-slate-600">目录驱动流程：先按章节填报，再统一校验与提交。</p>
+          <p className="text-sm text-slate-600">同一份预算原件再次上传将打开已有草稿。上传修订件会单独保存，原版本不受影响。</p>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <button
               type="button"
               onClick={() => handleStartNew('normal')}
@@ -1220,23 +1184,16 @@ export const WorkbenchPage: React.FC = () => {
               <div className="text-xs text-slate-500 mt-1">从最近一次填报位置继续</div>
             </button>
 
-            <button
-              type="button"
-              onClick={() => handleStartNew('copy_previous')}
-              className="rounded-lg border border-slate-200 bg-white px-4 py-4 text-left hover:border-brand-200 hover:bg-slate-50 transition-colors"
-            >
-              <div className="text-sm font-semibold text-slate-700">复制上期模式</div>
-              <div className="text-xs text-slate-500 mt-1">上传后自动复制上年草稿的补录和预算表原因</div>
-            </button>
+
           </div>
         </div>
 
         <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-6">
           <h3 className="text-sm font-semibold text-slate-800 mb-3">流程说明</h3>
           <div className="text-sm text-slate-600 space-y-2">
-            <p>1. 上传预算模板并自动解析。</p>
-            <p>2. 按目录 1-7 逐步填报，系统自动保存。</p>
-            <p>3. 第 8 步网页内预览排版，第 9 步直接下载 PDF 和 Excel。</p>
+            <p>1. 选择年度、主体和预算口径，上传一体化系统导出的 .xlsx 查询表。</p>
+            <p>2. 核对九张表、上年预算和本年说明，点击“保存草稿”保留进度。</p>
+            <p>3. 校验并核对预览，确认后下载正式 PDF 和 Excel。</p>
           </div>
         </div>
 
@@ -1269,7 +1226,8 @@ export const WorkbenchPage: React.FC = () => {
                     className="w-full text-left space-y-3"
                   >
                     <div className="rounded-md bg-slate-50 px-3 py-2">
-                      <p className="text-xs text-slate-500">{resolveOrgLabel(item.caliber)}</p>
+                      <p className="text-xs text-slate-500">{resolveOrgLabel(item.caliber)} · {item.id.slice(0, 8)}</p>
+                      <p className="truncate text-xs text-slate-500" title={item.file_name || ''}>{item.file_name}</p>
                       <p className="text-base font-bold text-slate-900 mt-1 leading-snug">{item.unit_name || item.unit_id}</p>
                     </div>
                     <div className="grid grid-cols-2 gap-2">
@@ -1290,9 +1248,9 @@ export const WorkbenchPage: React.FC = () => {
                       onClick={() => void handleDeleteDraft(item)}
                       disabled={
                         deletingDraftId === String(item.id)
-                        || !canDeleteDraftByStatus(item.status)
+                        || item.verified_budget || !canDeleteDraftByStatus(item.status)
                       }
-                      title={canDeleteDraftByStatus(item.status) ? '删除草稿' : '仅 DRAFT/VALIDATED 状态可删除'}
+                      title={item.verified_budget ? '已核验原件保留版本，不可删除' : canDeleteDraftByStatus(item.status) ? '删除草稿' : '仅 DRAFT/VALIDATED 状态可删除'}
                       className="inline-flex items-center gap-1 rounded-md border border-red-200 px-2.5 py-1 text-xs text-red-600 hover:bg-red-50 disabled:opacity-50 disabled:cursor-not-allowed"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -1324,11 +1282,6 @@ export const WorkbenchPage: React.FC = () => {
             返回任务首页
           </button>
         </div>
-        {uploadMode === 'copy_previous' && (
-          <div className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-700">
-            当前为“复制上期模式”：上传并解析完成后，系统会自动复制上一年度草稿中的补录字段和预算表原因说明。
-          </div>
-        )}
         <FileUpload onUploadComplete={handleUploadComplete} onError={handleUploadError} />
       </div>
     </div>
@@ -1467,7 +1420,7 @@ export const WorkbenchPage: React.FC = () => {
           </div>
         ) : (
           <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700">
-            预览已完成。现在可直接下载 PDF 和 Excel，无需发布步骤。
+            以下为预览件，不能替代已确认的正式版本。
           </div>
         )}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1669,12 +1622,21 @@ export const WorkbenchPage: React.FC = () => {
           </button>
 
           <div className="flex items-center gap-4">
+            <FinalEntry />
             <div className="flex items-center gap-2 px-3 py-1.5 bg-slate-100 rounded-full border border-slate-200">
               <User className="w-4 h-4 text-slate-500" />
               <span className="text-sm font-medium text-slate-700">
                 {user?.username} <span className="text-slate-400">({user?.role})</span>
               </span>
             </div>
+            {!user?.budget_department_id && <button
+              onClick={() => navigate('/dashboard')}
+              className="flex items-center gap-2 px-3 py-2 text-slate-600 hover:text-brand-600 hover:bg-brand-50 rounded-lg transition-colors duration-200 text-sm font-medium"
+              title="领导驾驶舱"
+            >
+              <BarChart3 className="w-4 h-4" />
+              <span>领导驾驶舱</span>
+            </button>}
             {isAdminView && (
               <button
                 onClick={() => navigate('/admin')}
@@ -1705,7 +1667,9 @@ export const WorkbenchPage: React.FC = () => {
           <>
             {stage === 'entry' && renderEntryStage()}
             {stage === 'upload' && renderUploadStage()}
-            {stage === 'directory' && renderDirectoryStage()}
+            {stage === 'directory' && (budgetDetail
+              ? <BudgetWorkflow key={budgetDetail.draft.id} initial={budgetDetail} onBack={() => setStage('entry')} />
+              : <><p className="rounded-md bg-amber-50 p-3 text-amber-900 mb-4">历史草稿可查阅。如需生成新的正式预算，请重新上传预算查询表。已生成版本不受影响。</p>{renderDirectoryStage()}</>)}
           </>
         )}
       </main>

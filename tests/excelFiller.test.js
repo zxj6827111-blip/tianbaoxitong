@@ -1,6 +1,7 @@
 ﻿const fs = require('node:fs/promises');
 const path = require('node:path');
 const ExcelJS = require('exceljs');
+const { create } = require('./helpers/createBudgetSource');
 const { fillExcelTemplate, __private } = require('../src/services/excelFiller');
 
 const SECTION_PROJECT = '\u4e03\u3001\u9879\u76ee\u7ecf\u8d39\u60c5\u51b5\u8bf4\u660e';
@@ -9,14 +10,14 @@ const REASON_PREFIX_INC = '\u8d22\u653f\u62e8\u6b3e\u6536\u5165\u652f\u51fa\u589
 const REASON_PREFIX_DEC = '\u8d22\u653f\u62e8\u6b3e\u6536\u5165\u652f\u51fa\u51cf\u5c11\u7684\u4e3b\u8981\u539f\u56e0\u662f';
 
 describe('excelFiller buildPayload', () => {
-  it('always emits section seven project header even when project fields are empty', () => {
+  it('never invents a negative declaration for missing project fields', () => {
     const block = __private.buildProjectExpenseBlock({ manual_inputs: {} });
     expect(block).toContain(SECTION_PROJECT);
     expect(block).toContain(SECTION_PROJECT_OVERVIEW);
-    expect(block).toContain('\n\u65e0\n');
+    expect(block).toContain('\n待填写\n');
   });
 
-  it('includes project section in other notes for unit caliber', () => {
+  it('does not invent a seventh section for unit reports', () => {
     const payload = __private.buildPayload({
       values: {
         manual_inputs: {
@@ -28,7 +29,7 @@ describe('excelFiller buildPayload', () => {
     });
 
     expect(payload.manualTexts.other_notes).toContain('alpha');
-    expect(payload.manualTexts.other_notes).toContain(SECTION_PROJECT);
+    expect(payload.manualTexts.other_notes).not.toContain(SECTION_PROJECT);
   });
 
   it('does not duplicate project section in other notes', () => {
@@ -44,6 +45,15 @@ describe('excelFiller buildPayload', () => {
 
     const occurrences = (payload.manualTexts.other_notes.match(new RegExp(SECTION_PROJECT, 'g')) || []).length;
     expect(occurrences).toBe(1);
+  });
+
+  it('does not round a small nonzero use to zero in the narrative', () => {
+    const payload = __private.buildPayload({
+      year: 2025,
+      values: { line_items_reason: [{ item_label: '某项', amount_current_wanyuan: 0.001, reason_text: '资料费' }] }
+    });
+    expect(payload.lineItemLines[0]).toContain('10.00元');
+    expect(payload.lineItemLines[0]).not.toContain('0.00万元');
   });
 
   it('builds dynamic fiscal trend reason line from manual reason', () => {
@@ -75,8 +85,8 @@ describe('excelFiller buildPayload', () => {
     expect(payload.sheetNames.functions).toBe('\u90e8\u95e8\u4e3b\u8981\u804c\u80fd');
     expect(payload.sheetNames.org).toBe('\u90e8\u95e8\u673a\u6784\u8bbe\u7f6e');
     expect(payload.sheetNames.explanation).toBe('\u90e8\u95e8\u7f16\u5236\u8bf4\u660e');
-    expect(payload.sheetMap.some((item) => item.target === '\u90e8\u95e8\u6536\u652f\u603b\u8868')).toBe(true);
-    expect(payload.sheetMap.some((item) => item.target === '\u90e8\u95e8\u653f\u5e9c\u6027\u57fa\u91d1\u62e8\u6b3e\u8868')).toBe(true);
+    expect(payload.tableSheets.includes('\u90e8\u95e8\u6536\u652f\u603b\u8868')).toBe(true);
+    expect(payload.tableSheets.includes('\u90e8\u95e8\u653f\u5e9c\u6027\u57fa\u91d1\u62e8\u6b3e\u8868')).toBe(true);
   });
 
   it('does not append project section into other notes for department caliber', () => {
@@ -297,9 +307,13 @@ describe('excelFiller narrative layout', () => {
 
   beforeAll(async () => {
     await fs.mkdir(tmpDir, { recursive: true });
-    const sourceWb = new ExcelJS.Workbook();
-    sourceWb.addWorksheet('Sheet1').getCell('A1').value = 'seed';
-    await sourceWb.xlsx.writeFile(sourcePath);
+    // An arbitrary workbook must not pass the publication path.
+    await fs.writeFile(sourcePath, create((data) => {
+      data.forEach(sheet => { sheet.A4 = '编制部门：测试单位'; });
+      const first = data[0];
+      first.D10 = first.D17 = 120;
+      for (const addr of ['E9', 'F9', 'G8', 'E10', 'F10', 'G10', 'E17', 'F17', 'G17']) delete first[addr];
+    }, 'department'));
 
     await fillExcelTemplate({
       templatePath,
@@ -328,6 +342,7 @@ describe('excelFiller narrative layout', () => {
           budget_change_reason: {
             value_text: '\u4e3b\u8981\u56e0\u9879\u76ee\u8c03\u6574'
           },
+          project_title: { value_text: '综合测试项目' },
           project_overview: { value_text: '\u9879\u76ee\u6982\u8ff0\u6bb5\u843d\u3002'.repeat(6) },
           project_basis: { value_text: '\u7acb\u9879\u4f9d\u636e\u6bb5\u843d\u3002'.repeat(6) },
           project_subject: { value_text: '\u5b9e\u65bd\u4e3b\u4f53\u6bb5\u843d\u3002'.repeat(6) },
@@ -338,14 +353,10 @@ describe('excelFiller narrative layout', () => {
         },
         line_items_reason: [
           {
-            item_label: '\u4e00\u822c\u516c\u5171\u670d\u52a1\u652f\u51fa',
-            amount_current_wanyuan: 43.83,
-            reason_text: '\u4e3b\u8981\u7528\u4e8e\u4e13\u9879\u666e\u67e5\u6d3b\u52a8\u3002'
-          },
-          {
-            item_label: '\u7fa4\u4f17\u56e2\u4f53\u4e8b\u52a1',
-            amount_current_wanyuan: 42.29,
-            reason_text: '\u4e3b\u8981\u7528\u4e8e\u4e00\u822c\u884c\u653f\u7ba1\u7406\u4e8b\u52a1\u3002'
+            item_key: 'line_item_2296002',
+            item_label: '其他支出（类）某款（款）某项（项）',
+            amount_current_wanyuan: 0.012,
+            reason_text: '主要用于专项普查测试活动。'
           }
         ]
       }
@@ -354,6 +365,10 @@ describe('excelFiller narrative layout', () => {
     workbook = new ExcelJS.Workbook();
     await workbook.xlsx.readFile(outputPath);
   }, 60000);
+
+  it('distinguishes the name of the project from the chapter label', () => {
+    expect(workbook.worksheets[16].getCell('A1').value).toBe('项目经费情况说明（综合测试项目）');
+  });
 
   it('keeps function and organization narrative blocks in merged paragraph cells', () => {
     const functionsSheet = workbook.getWorksheet('\u90e8\u95e8\u4e3b\u8981\u804c\u80fd');

@@ -9,6 +9,7 @@ interface UserRow {
   role: string | null;
   roles: string[];
   department_id: string | null;
+  budget_department_id?: string | null;
   department_name: string | null;
   unit_id: string | null;
   unit_name: string | null;
@@ -38,6 +39,7 @@ type FormState = {
   username: string;
   password: string;
   role: string;
+  budgetRollupOnly: boolean;
   department_id: string;
   managed_unit_ids: string[];
   can_create_budget: boolean;
@@ -48,6 +50,7 @@ const EMPTY_FORM: FormState = {
   username: '',
   password: '',
   role: 'reporter',
+  budgetRollupOnly: false,
   department_id: '',
   managed_unit_ids: [],
   can_create_budget: true,
@@ -146,7 +149,7 @@ const UserManagement: React.FC<UserManagementProps> = ({ isOpen, onClose }) => {
 
   const openEditForm = async (user: UserRow) => {
     setEditingUser(user);
-    const departmentId = user.department_id || '';
+    const departmentId = user.budget_department_id || user.department_id || '';
     let selectedManagedUnits: string[] = [];
 
     if (Array.isArray(user.managed_unit_ids) && user.managed_unit_ids.length > 0) {
@@ -159,6 +162,7 @@ const UserManagement: React.FC<UserManagementProps> = ({ isOpen, onClose }) => {
       username: user.email || '',
       password: '',
       role: user.role || 'reporter',
+      budgetRollupOnly: !!user.budget_department_id,
       department_id: departmentId,
       managed_unit_ids: selectedManagedUnits,
       can_create_budget: user.can_create_budget !== false,
@@ -171,22 +175,9 @@ const UserManagement: React.FC<UserManagementProps> = ({ isOpen, onClose }) => {
     setFormOpen(true);
   };
 
-  const handleDepartmentChange = async (departmentId: string) => {
-    if (!departmentId) {
-      setForm((prev) => ({
-        ...prev,
-        department_id: '',
-        managed_unit_ids: []
-      }));
-      return;
-    }
-
-    const units = await loadUnitsByDepartmentId(departmentId);
-    setForm((prev) => ({
-      ...prev,
-      department_id: departmentId,
-      managed_unit_ids: units.map((unit) => unit.id)
-    }));
+  const handleDepartmentChange = (departmentId: string) => {
+    // Never grant all child units as a side effect of selecting a department.
+    setForm((prev) => ({ ...prev, department_id: departmentId, managed_unit_ids: [] }));
   };
 
   const toggleManagedUnit = (unitId: string, checked: boolean) => {
@@ -235,6 +226,10 @@ const UserManagement: React.FC<UserManagementProps> = ({ isOpen, onClose }) => {
       return;
     }
 
+    if (!form.budgetRollupOnly && ['reporter', 'viewer'].includes(form.role) && !form.managed_unit_ids.length) {
+      setError('请明确勾选可管理单位，或选择部门汇总预算专账号');
+      return;
+    }
     setSubmitting(true);
     setError(null);
     try {
@@ -243,7 +238,8 @@ const UserManagement: React.FC<UserManagementProps> = ({ isOpen, onClose }) => {
         username,
         display_name: username,
         role: form.role,
-        department_id: form.department_id || null,
+        department_id: form.budgetRollupOnly ? null : form.department_id || null,
+        budget_department_id: form.budgetRollupOnly ? form.department_id : null,
         unit_id: form.managed_unit_ids[0] || null,
         managed_unit_ids: form.managed_unit_ids,
         can_create_budget: form.can_create_budget,
@@ -269,6 +265,20 @@ const UserManagement: React.FC<UserManagementProps> = ({ isOpen, onClose }) => {
     }
   };
 
+  const revokeRollup = async () => {
+    if (!editingUser?.budget_department_id || !window.confirm('撤销此账号的部门汇总预算权限？已生成的版本将继续保留。')) return;
+    setSubmitting(true);
+    try {
+      await apiClient.updateAdminUser(editingUser.id, { budget_department_id: null });
+      await loadBaseData();
+      closeForm();
+    } catch (err: any) {
+      setError(err?.response?.data?.message || '撤销授权失败');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const removeUser = async (user: UserRow) => {
     const ok = confirm(`确认删除用户 ${user.email} 吗？此操作不可恢复。`);
     if (!ok) return;
@@ -282,6 +292,7 @@ const UserManagement: React.FC<UserManagementProps> = ({ isOpen, onClose }) => {
   };
 
   const renderManagedUnits = (user: UserRow) => {
+    if (user.budget_department_id) return '仅部门汇总预算，不含本级和下属单位';
     const names = Array.isArray(user.managed_unit_names) ? user.managed_unit_names.filter(Boolean) : [];
     if (names.length > 0) {
       return names.join('、');
@@ -307,7 +318,7 @@ const UserManagement: React.FC<UserManagementProps> = ({ isOpen, onClose }) => {
         <div className="px-6 py-4 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
           <div>
             <h3 className="text-lg font-bold text-slate-900">用户管理</h3>
-            <p className="text-xs text-slate-500">新增用户已简化：用户名、密码、部门、单位勾选、权限勾选</p>
+            <p className="text-xs text-slate-500">请按实际职责选择单位填报或部门汇总预算专账号。</p>
           </div>
           <button onClick={onClose} className="p-2 hover:bg-slate-200 rounded-lg transition-colors">
             <X className="w-5 h-5 text-slate-600" />
@@ -383,6 +394,7 @@ const UserManagement: React.FC<UserManagementProps> = ({ isOpen, onClose }) => {
                 </button>
               </div>
               <div className="p-5 space-y-4 overflow-y-auto flex-1 min-h-0">
+                {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
                 <div className="grid grid-cols-2 gap-3">
                   <label className="text-sm text-slate-700">
                     用户名
@@ -420,15 +432,29 @@ const UserManagement: React.FC<UserManagementProps> = ({ isOpen, onClose }) => {
                     </select>
                   </label>
                   <label className="text-sm text-slate-700">
-                    角色（默认主账号）
-                    <input
-                      readOnly
-                      className="mt-1 w-full border border-slate-300 rounded-md px-3 py-2 text-sm bg-slate-50 text-slate-600"
-                      value={form.role === 'reporter' ? '主账号（默认最高权限）' : renderRoleLabel(form.role)}
-                    />
+                    账号用途
+                    {form.role === 'reporter' ? (
+                      <select
+                        className="mt-1 w-full border border-slate-300 rounded-md px-3 py-2 text-sm"
+                        value={form.budgetRollupOnly ? 'department' : 'unit'}
+                        onChange={(event) => {
+                          const budgetRollupOnly = event.target.value === 'department';
+                          setForm(prev => ({ ...prev, budgetRollupOnly, managed_unit_ids: [],
+                            can_create_budget: true, can_create_final: false }));
+                        }}
+                      >
+                        <option value="unit">单位填报（勾选指定单位）</option>
+                        <option value="department">部门汇总预算专账号</option>
+                      </select>
+                    ) : <div className="mt-1 py-2">{renderRoleLabel(form.role)}</div>}
                   </label>
                 </div>
 
+                {form.budgetRollupOnly ? (
+                  <p className="rounded-lg border border-blue-200 bg-blue-50 p-3 text-sm text-blue-800">
+                    仅可上传、补填、核验、确认和下载所选部门的汇总预算。不可访问本级或下属单位，不含决算权限。
+                  </p>
+                ) : <>
                 <div className="rounded-lg border border-slate-200 p-3">
                   <div className="flex items-center justify-between gap-2 mb-2">
                     <p className="text-sm font-medium text-slate-800">创建权限（勾选）</p>
@@ -498,8 +524,11 @@ const UserManagement: React.FC<UserManagementProps> = ({ isOpen, onClose }) => {
                     </div>
                   )}
                 </div>
+                </>}
               </div>
               <div className="px-5 py-4 border-t border-slate-200 bg-slate-50 flex justify-end gap-2 shrink-0">
+                {editingUser?.budget_department_id && <button type="button" disabled={submitting}
+                  onClick={revokeRollup} className="mr-auto rounded-lg px-4 py-2 text-sm text-red-700 hover:bg-red-50">撤销部门授权</button>}
                 <button onClick={closeForm} className="px-4 py-2 rounded-lg text-sm text-slate-700 hover:bg-slate-200">
                   取消
                 </button>

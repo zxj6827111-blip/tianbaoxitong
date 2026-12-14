@@ -15,6 +15,7 @@ const getUserWithRoles = async (userId) => {
             display_name,
             unit_id,
             department_id,
+            budget_department_id,
             managed_unit_ids,
             can_create_budget,
             can_create_final

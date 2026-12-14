@@ -28,31 +28,24 @@ const resolveTemplatePath = (caliber = 'unit') => {
   throw error;
 };
 
-const renderExcel = async ({ values, reportVersionId, draftSnapshotHash, sourcePath, year, caliber = 'unit', suffix = 'report.xlsx' }) => {
+const renderExcel = async ({ values, reportVersionId, draftSnapshotHash, sourcePath, year, caliber = 'unit', suffix = 'report.xlsx', expectedSourceSha, unitName, departmentName }) => {
+  require('./budgetPublicLayout').assertDistrict({ year, caliber, unitName, departmentName });
   await ensureReportDir();
   const excelPath = getReportFilePath({ reportVersionId, suffix });
   const templatePath = resolveTemplatePath(caliber);
 
-  try {
-    await fillExcelTemplate({
-      templatePath,
-      sourcePath,
-      outputPath: excelPath,
-      values,
-      year,
-      caliber
-    });
-  } catch (error) {
-    console.error('Error filling Excel template:', error);
-    throw error;
-  }
+  const { templateSha, identity } = await fillExcelTemplate({
+    templatePath, sourcePath, outputPath: excelPath, values, year, caliber,
+    expectedSourceSha, unitName, departmentName
+  });
 
   const buffer = await require('node:fs/promises').readFile(excelPath);
   const excelSha = crypto.createHash('sha256').update(buffer).digest('hex');
 
-  return { excelPath, excelSha };
+  return { excelPath, excelSha, templateSha, identity };
 };
 
 module.exports = {
+  resolveTemplatePath,
   renderExcel
 };

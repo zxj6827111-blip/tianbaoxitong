@@ -11,6 +11,7 @@ const adminSuggestionRoutes = require('./routes/adminSuggestions');
 const adminHistoryRoutes = require('./routes/adminHistory');
 const metricsRoutes = require('./routes/metrics');
 const historyRoutes = require('./routes/history');
+const dashboardRoutes = require('./routes/dashboard');
 const uploadRoutes = require('./routes/uploads');
 const draftRoutes = require('./routes/drafts');
 const reportVersionRoutes = require('./routes/reportVersions');
@@ -59,6 +60,8 @@ app.use((req, res, next) => {
   next();
 });
 
+// A single FINAL draft may contain hundreds of item-level explanations.
+app.use('/api/final', express.json({ limit: '1mb' }));
 app.use(express.json());
 
 // Global Request Logger (default: concise, one line per non-health request)
@@ -126,6 +129,7 @@ app.use('/api/admin/archives', adminArchivesRoutes);
 app.use('/api/admin/suggestions', adminSuggestionRoutes);
 app.use('/api/admin/history', adminHistoryRoutes);
 app.use('/api/history', historyRoutes);
+app.use('/api/dashboard', dashboardRoutes);
 app.use('/api/uploads', uploadRoutes);
 app.use('/api/drafts', draftRoutes);
 app.use('/api/report_versions', reportVersionRoutes);

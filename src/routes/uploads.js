@@ -8,7 +8,7 @@ const { AppError } = require('../errors');
 const {
   requireAuth,
   requireRole,
-  requireScope,
+  requireBudgetScope,
   isAdminLike,
   scopeAllowsUnit
 } = require('../middleware/auth');
@@ -30,57 +30,18 @@ const upload = multer({
   }
 });
 
-const CALIBERS = Object.freeze({
-  UNIT: 'unit',
-  DEPARTMENT: 'department'
-});
-
-const normalizeCaliber = (value) => {
-  const normalized = String(value || '').trim().toLowerCase();
-  if (normalized === CALIBERS.DEPARTMENT) return CALIBERS.DEPARTMENT;
-  if (normalized === CALIBERS.UNIT) return CALIBERS.UNIT;
-  return null;
-};
-
-const getBudgetMappingByCaliber = (caliber) => (
-  caliber === CALIBERS.DEPARTMENT ? BUDGET_MAPPING_DEPARTMENT : BUDGET_MAPPING
-);
-
-const buildParseCaliberOrder = (preferredCaliber) => {
-  const normalizedPreferred = normalizeCaliber(preferredCaliber);
-  const order = [];
-  if (normalizedPreferred) {
-    order.push(normalizedPreferred);
-  }
-  if (!order.includes(CALIBERS.UNIT)) {
-    order.push(CALIBERS.UNIT);
-  }
-  if (!order.includes(CALIBERS.DEPARTMENT)) {
-    order.push(CALIBERS.DEPARTMENT);
-  }
-  return order;
-};
-
-const parseWorkbookWithAutoCaliber = async ({ filePath, preferredCaliber }) => {
-  const parseOrder = buildParseCaliberOrder(preferredCaliber);
-  const parseErrors = [];
-
-  for (const caliber of parseOrder) {
-    try {
-      const parseResult = await parseBudgetWorkbook(filePath, getBudgetMappingByCaliber(caliber));
-      return { parseResult, caliber };
-    } catch (error) {
-      parseErrors.push({ caliber, error });
-    }
-  }
-
-  const preferredError = parseErrors.find((item) => item.caliber === normalizeCaliber(preferredCaliber))?.error;
-  throw preferredError || parseErrors[0]?.error || new Error('Failed to parse workbook');
-};
-
-router.get('/scope-options', requireAuth, requireRole(['admin', 'maintainer', 'reporter']), requireScope({ enforceWriteGuard: false }), async (req, res, next) => {
+router.get('/scope-options', requireAuth, requireRole(['admin', 'maintainer', 'reporter']), requireBudgetScope, async (req, res, next) => {
   try {
     const adminLike = Boolean(req.scopeMeta?.isAdminLike);
+    const budgetDepartmentId = req.scopeFilter?.budget_department_id;
+    if (budgetDepartmentId) {
+      const { rows } = await db.query('SELECT id,name FROM org_department WHERE id=$1', [budgetDepartmentId]);
+      if (!rows.length) throw forbidden();
+      return res.json({
+        departments: rows, units: [], default_department_id: budgetDepartmentId,
+        default_unit_id: null, budget_department_id: budgetDepartmentId
+      });
+    }
     let whereClause = '';
     let params = [];
 
@@ -128,6 +89,10 @@ router.get('/scope-options', requireAuth, requireRole(['admin', 'maintainer', 'r
     }));
 
     const departmentMap = new Map();
+    if (adminLike) {
+      const all = await db.query('SELECT id, name FROM org_department ORDER BY name');
+      for (const d of all.rows) departmentMap.set(d.id, d.name);
+    }
     units.forEach((unit) => {
       const departmentId = String(unit.department_id || '').trim();
       if (!departmentId || departmentMap.has(departmentId)) return;
@@ -156,470 +121,152 @@ router.get('/scope-options', requireAuth, requireRole(['admin', 'maintainer', 'r
   }
 });
 
-router.post('/', requireAuth, requireRole(['admin', 'maintainer', 'reporter']), requireScope(), upload.single('file'), async (req, res, next) => {
+const invalid = (message, code = 'VALIDATION_ERROR') => new AppError({ statusCode: 422, code, message });
+const forbidden = () => new AppError({ statusCode: 403, code: 'FORBIDDEN', message: '当前账号无此填报主体权限。' });
+const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+const writeGuards = [requireAuth, requireRole(['admin', 'maintainer', 'reporter']), requireBudgetScope];
+
+async function resolveOwner(req) {
+  const { unit_id, department_id, caliber, year } = req.body;
+  if (!/^\d{4}$/.test(String(year)) || Number(year) < 2000 || Number(year) > 2099) throw invalid('请选择预算年度。');
+  if ([req.body.report_type, req.body.category, req.body.stage, req.query.report_type]
+    .some(t => t != null && String(t).toUpperCase() !== 'BUDGET')) throw invalid('这里只能导入预算工作簿。', 'CATEGORY_MISMATCH');
+  const rollup = caliber === 'department';
+  if (caliber != null && !['unit', 'department'].includes(caliber)) throw invalid('请选择部门或单位口径。');
+  if (rollup) {
+    if (!isAdminLike(req.user) && (!req.scopeFilter?.budget_department_id
+      || req.scopeFilter.budget_department_id !== department_id)) throw forbidden();
+    if (!uuid.test(department_id) || unit_id) throw invalid('部门汇总必须单独选择部门，不可指定本级或下属单位。');
+    const { rows } = await db.query('SELECT id, name FROM org_department WHERE id = $1', [department_id]);
+    if (!rows[0]) throw invalid('找不到指定的部门。');
+    return { year: Number(year), caliber, departmentId: rows[0].id, departmentName: rows[0].name, unitId: null };
+  }
+  if (req.scopeFilter?.budget_department_id) throw forbidden();
+  const id = unit_id || (!isAdminLike(req.user) && (req.user.unit_id || (req.scopeFilter?.unit_ids?.length === 1 && req.scopeFilter.unit_ids[0])));
+  if (!uuid.test(id)) throw invalid('请明确选择预算单位；导入部门汇总请切换口径。');
+  if (!isAdminLike(req.user) && !scopeAllowsUnit(req.scopeFilter, id)) throw forbidden();
+  const { rows } = await db.query(`SELECT u.id, u.name, u.department_id, dep.name AS department_name
+    FROM org_unit u JOIN org_department dep ON dep.id = u.department_id WHERE u.id = $1`, [id]);
+  if (!rows[0] || (department_id && department_id !== rows[0].department_id)) throw invalid('所选单位与主管部门不匹配。');
+  return { year: Number(year), caliber: 'unit', unitId: id, unitName: rows[0].name, departmentName: rows[0].department_name, departmentId: null };
+}
+
+async function saveParsedBudget(client, job, parsed, userId) {
+  const cells = await client.query(`INSERT INTO parsed_cells
+    (upload_id, sheet_name, cell_address, anchor, raw_value, normalized_value, value_type, number_format)
+    SELECT $1, sheet_name, cell_address, anchor, raw_value, normalized_value, value_type, number_format
+    FROM jsonb_to_recordset($2::jsonb) AS cell(sheet_name text,cell_address text,anchor text,raw_value text,
+      normalized_value text,value_type text,number_format text)
+    RETURNING id, sheet_name, cell_address`, [job.id, JSON.stringify(parsed.parsedCells)]);
+  const cellIndex = new Map(cells.rows.map(r => [r.sheet_name + '::' + r.cell_address, r]));
+  const facts = parsed.facts.map(fact => {
+    const evidence = (fact.evidence_cells || []).map(c => cellIndex.get(c.sheet_name + '::' + c.cell_address));
+    if (evidence.some(c => !c) || !Number.isFinite(fact.value_numeric)) throw invalid('金额或原始单元格无效：' + fact.key);
+    return { key: fact.key, value_numeric: fact.value_numeric, evidence: { cells: evidence, unit: '元' } };
+  });
+  await client.query(`INSERT INTO facts_budget
+    (upload_id, unit_id, budget_department_id, year, key, value_numeric, evidence, provenance)
+    SELECT $1, $2, $3, $4, key, value_numeric, evidence, 'upload_excel'
+      FROM jsonb_to_recordset($5::jsonb) AS fact(key text, value_numeric numeric, evidence jsonb)`,
+    [job.id, job.unit_id, job.budget_department_id, job.year, JSON.stringify(facts)]);
+  const { rows } = await client.query(`INSERT INTO report_draft
+    (unit_id,budget_department_id,year,template_version,status,created_by,upload_id)
+    VALUES ($1,$2,$3,'shanghai_budget_r1','DRAFT',$4,$5) RETURNING id, status`,
+  [job.unit_id, job.budget_department_id, job.year, userId, job.id]);
+  const draft = rows[0];
+  const texts = parsed.texts.map(t => ({ key: t.key, value_text: sanitizeManualTextByKey(t.key, t.value_text) || null }));
+  await client.query(`INSERT INTO manual_inputs (draft_id,key,value_text,updated_by,evidence)
+    SELECT $1,key,value_text,$2,'{"source":"upload_excel"}'::jsonb
+      FROM jsonb_to_recordset($3::jsonb) AS item(key text,value_text text)`, [draft.id, userId, JSON.stringify(texts)]);
+  return draft.id;
+}
+
+// Parse the supplied bytes before committing anything. Each changed file has its
+// own immutable source, facts and draft; a repeated request reopens that draft.
+router.post('/', ...writeGuards, upload.single('file'), async (req, res, next) => {
+  let filePath;
+  let client;
+  let committing = false;
   try {
-    if (!req.file) {
-      return next(new AppError({
-        statusCode: 400,
-        code: 'FILE_REQUIRED',
-        message: 'Excel file is required'
-      }));
-    }
-
-    const ext = path.extname(req.file.originalname || '').toLowerCase();
-    if (ext !== '.xlsx') {
-      return next(new AppError({
-        statusCode: 400,
-        code: 'INVALID_FILE_TYPE',
-        message: 'Only .xlsx files are supported'
-      }));
-    }
-
-    // Admin/maintainer can operate on any unit; scoped users can only target assigned unit_ids.
-    const adminLike = isAdminLike(req.user);
-    const selectedDepartmentId = req.body.department_id
-      ? String(req.body.department_id).trim()
-      : '';
-    const requestedUnitId = req.body.unit_id
-      ? String(req.body.unit_id).trim()
-      : '';
-    const scopedUnitIds = Array.isArray(req.scopeFilter?.unit_ids)
-      ? req.scopeFilter.unit_ids.map((value) => String(value))
-      : [];
-    let resolvedUnitId = '';
-
-    if (adminLike) {
-      resolvedUnitId = requestedUnitId;
-    } else if (requestedUnitId) {
-      if (!scopeAllowsUnit(req.scopeFilter, requestedUnitId)) {
-        return next(new AppError({
-          statusCode: 403,
-          code: 'FORBIDDEN',
-          message: 'No permission to operate this unit'
-        }));
-      }
-      resolvedUnitId = requestedUnitId;
-    } else if (req.user.unit_id) {
-      resolvedUnitId = String(req.user.unit_id);
-    } else if (scopedUnitIds.length === 1) {
-      resolvedUnitId = scopedUnitIds[0];
-    }
-    const year = Number(req.body.year);
-    const requestedCaliber = normalizeCaliber(req.body.caliber);
-    let initialCaliber = requestedCaliber || CALIBERS.UNIT;
-
-    if (!Number.isInteger(year)) {
-      return next(new AppError({
-        statusCode: 400,
-        code: 'VALIDATION_ERROR',
-        message: 'year is required'
-      }));
-    }
-
-    if (selectedDepartmentId) {
-      if (resolvedUnitId) {
-        const unitDepartmentResult = await db.query(
-          `SELECT department_id
-           FROM org_unit
-           WHERE id = $1`,
-          [resolvedUnitId]
-        );
-        const mappedDepartmentId = unitDepartmentResult.rows[0]?.department_id
-          ? String(unitDepartmentResult.rows[0].department_id).trim()
-          : '';
-
-        if (!mappedDepartmentId) {
-          return next(new AppError({
-            statusCode: 400,
-            code: 'VALIDATION_ERROR',
-            message: 'unit_id is invalid'
-          }));
-        }
-
-        if (mappedDepartmentId !== selectedDepartmentId) {
-          return next(new AppError({
-            statusCode: 400,
-            code: 'VALIDATION_ERROR',
-            message: 'unit_id does not belong to department_id'
-          }));
-        }
-      } else {
-        const fallbackUnitQuery = adminLike
-          ? `SELECT id
-             FROM org_unit
-             WHERE department_id = $1
-             ORDER BY
-               CASE WHEN name ~ '(本级|机关|本部)' THEN 0 ELSE 1 END,
-               sort_order ASC,
-               name ASC,
-               id ASC
-             LIMIT 1`
-          : `SELECT id
-             FROM org_unit
-             WHERE department_id = $1
-               AND id = ANY($2::uuid[])
-             ORDER BY
-               CASE WHEN name ~ '(本级|机关|本部)' THEN 0 ELSE 1 END,
-               sort_order ASC,
-               name ASC,
-               id ASC
-             LIMIT 1`;
-        const fallbackUnitResult = await db.query(
-          fallbackUnitQuery,
-          adminLike ? [selectedDepartmentId] : [selectedDepartmentId, scopedUnitIds]
-        );
-
-        if (fallbackUnitResult.rowCount === 0) {
-          return next(new AppError({
-            statusCode: 400,
-            code: 'VALIDATION_ERROR',
-            message: adminLike
-              ? 'selected department has no units'
-              : 'selected department has no accessible units'
-          }));
-        }
-
-        resolvedUnitId = String(fallbackUnitResult.rows[0].id);
-        initialCaliber = CALIBERS.DEPARTMENT;
-      }
-    }
-
-    if (!resolvedUnitId) {
-      return next(new AppError({
-        statusCode: 400,
-        code: 'VALIDATION_ERROR',
-        message: adminLike
-          ? 'department_id is required; unit_id is optional'
-          : (scopedUnitIds.length > 1
-            ? 'unit_id is required for current account'
-            : 'User has no assigned unit')
-      }));
-    }
-
-    const fileHash = crypto.createHash('sha256').update(req.file.buffer).digest('hex');
-
-    // Check for existing upload and delete it (Overwrite strategy)
-    // This allows users to re-upload if parsing failed or they want to start over
-    const client = await db.pool.connect();
-    let oldFilePathToDelete = null;
-    let newFilePath = null;
-    try {
+    if (!req.file) throw invalid('请选择预算工作簿。', 'FILE_REQUIRED');
+    const { buffer, originalname } = req.file;
+    if (path.extname(originalname).toLowerCase() !== '.xlsx') throw invalid('只支持 .xlsx 预算查询表，不能用草案附表或旧版 .xls。', 'INVALID_FILE_TYPE');
+    const scope = await resolveOwner(req);
+    const mapping = scope.caliber === 'department' ? BUDGET_MAPPING_DEPARTMENT : BUDGET_MAPPING;
+    const parsed = await parseBudgetWorkbook(buffer, mapping, scope);
+    const fileHash = crypto.createHash('sha256').update(buffer).digest('hex');
+    if (parsed.identity?.sha256 !== fileHash || parsed.identity.sheets?.length !== 9) throw invalid('预算主表未完成核验。');
+    const utfName = Buffer.from(originalname, 'latin1').toString('utf8');
+    const name = utfName.includes('�') || /[^\x00-\xff]/.test(originalname) ? originalname : utfName;
+    const fileName = Buffer.byteLength(name) > 205 ? 'budget.xlsx' : name;
+    const { unitId, departmentId, year, caliber } = scope;
+    client = await db.getClient();
+    await client.query('BEGIN');
+    const saved = await client.query(`INSERT INTO upload_job
+      (unit_id,budget_department_id,year,caliber,file_name,file_hash,status,uploaded_by,source_identity)
+      VALUES ($1,$2,$3,$4,$5,$6,'PARSED',$7,$8) ON CONFLICT DO NOTHING RETURNING *`,
+    [unitId, departmentId, year, caliber, fileName, fileHash, req.user.id, JSON.stringify(parsed.identity)]);
+    let draftId, uploadId;
+    if (saved.rowCount) {
+      const job = saved.rows[0];
+      uploadId = job.id;
+      draftId = await saveParsedBudget(client, job, parsed, req.user.id);
       await ensureUploadDir();
-      await client.query('BEGIN');
-
-      // Find existing upload
-      const existing = await client.query(
-        'SELECT id, file_name FROM upload_job WHERE unit_id = $1 AND year = $2',
-        [resolvedUnitId, year]
-      );
-
-      if (existing.rowCount > 0) {
-        const oldId = existing.rows[0].id;
-        const oldFileName = existing.rows[0].file_name;
-        oldFilePathToDelete = getUploadFilePath(oldId, oldFileName);
-
-        // Delete related drafts first (if any)
-        await client.query('DELETE FROM report_draft WHERE upload_id = $1', [oldId]);
-        // Delete parsed data
-        await client.query('DELETE FROM parsed_cells WHERE upload_id = $1', [oldId]);
-        await client.query('DELETE FROM facts_budget WHERE upload_id = $1', [oldId]);
-        // Delete the upload job itself
-        await client.query('DELETE FROM upload_job WHERE id = $1', [oldId]);
-      }
-
-      const insertResult = await client.query(
-        `INSERT INTO upload_job (unit_id, year, caliber, file_name, file_hash, status, uploaded_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
-         RETURNING id, file_hash, status`,
-        [resolvedUnitId, year, initialCaliber, req.file.originalname, fileHash, 'UPLOADED', req.user.id]
-      );
-
-      const uploadId = insertResult.rows[0].id;
-      newFilePath = getUploadFilePath(uploadId, req.file.originalname);
-      await fs.writeFile(newFilePath, req.file.buffer);
-
-      await client.query('COMMIT');
-
-      if (oldFilePathToDelete) {
-        try {
-          await fs.unlink(oldFilePathToDelete);
-        } catch {
-          // Ignore old-file cleanup failure after commit.
-        }
-      }
-
-      return res.status(201).json({
-        upload_id: uploadId,
-        file_hash: insertResult.rows[0].file_hash,
-        status: insertResult.rows[0].status
-      });
-
-    } catch (error) {
-      try {
-        await client.query('ROLLBACK');
-      } catch {
-        // Ignore rollback failures when transaction is not active.
-      }
-
-      if (newFilePath) {
-        try {
-          await fs.unlink(newFilePath);
-        } catch {
-          // Ignore cleanup failure for partially-written files.
-        }
-      }
-      throw error;
-    } finally {
-      client.release();
+      const destination = getUploadFilePath(uploadId, fileName);
+      await fs.writeFile(destination, buffer, { flag: 'wx', mode: 0o600 });
+      filePath = destination;
+    } else {
+      const { rows } = await client.query(`SELECT j.id,d.id AS draft_id,j.file_name FROM upload_job j
+        JOIN report_draft d ON d.upload_id=j.id WHERE j.unit_id IS NOT DISTINCT FROM $1 AND
+        j.budget_department_id IS NOT DISTINCT FROM $2 AND j.year=$3 AND j.caliber=$4 AND j.file_hash=$5
+        AND j.stage='BUDGET' AND j.source_identity IS NOT NULL
+        AND d.stage='BUDGET' AND d.year=j.year AND d.unit_id IS NOT DISTINCT FROM j.unit_id
+        AND d.budget_department_id IS NOT DISTINCT FROM j.budget_department_id FOR SHARE OF j,d`,
+      [unitId, departmentId, year, caliber, fileHash]);
+      if (!rows[0]) throw invalid('同一文件正在更新，请刷新后重试。');
+      uploadId = rows[0].id;
+      draftId = rows[0].draft_id;
+      const existing = await fs.readFile(getUploadFilePath(uploadId, rows[0].file_name)).catch(() => null);
+      if (!existing || !existing.equals(buffer)) throw invalid('已存原件缺失或校验失败，请管理员核实后再继续。', 'SOURCE_CHANGED');
     }
+    committing = true;
+    await client.query('COMMIT');
+    return res.status(201).json({ upload_id: uploadId, draft_id: draftId, status: 'PARSED', caliber,
+      file_hash: fileHash, reused: !saved.rowCount, warnings: parsed.identity.warnings });
   } catch (error) {
+    if (client) await client.query('ROLLBACK').catch(() => {});
+    // A lost response to COMMIT is ambiguous; never unlink a possibly committed source.
+    if (filePath && !committing) await fs.unlink(filePath).catch(() => {});
     return next(error);
+  } finally {
+    client?.release();
   }
 });
 
-router.post('/:id/parse', requireAuth, requireRole(['admin', 'maintainer', 'reporter']), requireScope(), async (req, res, next) => {
-  const uploadId = req.params.id;
-  const client = await db.getClient();
-
+// Compatibility for two-step clients. Parsing is already complete and never
+// overwrites a manually edited draft.
+router.post('/:id/parse', ...writeGuards, async (req, res, next) => {
   try {
-    await client.query('BEGIN');
-
-    const uploadResult = await client.query(
-      `SELECT id, unit_id, year, file_name, caliber, uploaded_by
-       FROM upload_job
-       WHERE id = $1`,
-      [uploadId]
-    );
-
-    if (uploadResult.rowCount === 0) {
-      throw new AppError({
-        statusCode: 404,
-        code: 'UPLOAD_NOT_FOUND',
-        message: 'Upload not found'
-      });
-    }
-
-    const uploadJob = uploadResult.rows[0];
-    let hasUploadAccess = Boolean(req.scopeMeta?.isAdminLike);
-    if (!hasUploadAccess) {
-      hasUploadAccess = scopeAllowsUnit(req.scopeFilter, uploadJob.unit_id);
-    }
-    const hasExplicitUnitScope = Boolean(req.scopeFilter?.unit_id)
-      || (Array.isArray(req.scopeFilter?.unit_ids) && req.scopeFilter.unit_ids.length > 0);
-    if (!hasUploadAccess && req.scopeFilter?.department_id && !hasExplicitUnitScope) {
-      const scopeCheck = await client.query(
-        `SELECT 1
-         FROM org_unit
-         WHERE id = $1
-           AND department_id = $2`,
-        [uploadJob.unit_id, req.scopeFilter.department_id]
-      );
-      hasUploadAccess = scopeCheck.rowCount > 0;
-    }
-
-    if (!hasUploadAccess) {
-      throw new AppError({
-        statusCode: 403,
-        code: 'FORBIDDEN',
-        message: 'No permission to parse this upload'
-      });
-    }
-
-    const existingDraft = await client.query(
-      `SELECT id, status
-       FROM report_draft
-       WHERE upload_id = $1`,
-      [uploadId]
-    );
-
-    if (existingDraft.rowCount > 0) {
-      await client.query('COMMIT');
-      return res.json({
-        draft_id: existingDraft.rows[0].id,
-        upload_id: uploadId,
-        extracted_keys_count: 0,
-        status: existingDraft.rows[0].status
-      });
-    }
-
-    const filePath = getUploadFilePath(uploadId, uploadJob.file_name);
-    const { parseResult, caliber: resolvedCaliber } = await parseWorkbookWithAutoCaliber({
-      filePath,
-      preferredCaliber: uploadJob.caliber
-    });
-
-    await client.query('DELETE FROM parsed_cells WHERE upload_id = $1', [uploadId]);
-    await client.query('DELETE FROM facts_budget WHERE upload_id = $1', [uploadId]);
-
-    const parsedCells = parseResult.parsedCells;
-    const parsedCellRows = [];
-
-    for (const cell of parsedCells) {
-      const insertCell = await client.query(
-        `INSERT INTO parsed_cells
-          (upload_id, sheet_name, cell_address, anchor, raw_value, normalized_value, value_type, number_format)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-         RETURNING id, sheet_name, cell_address`,
-        [
-          uploadId,
-          cell.sheet_name,
-          cell.cell_address,
-          cell.anchor,
-          cell.raw_value,
-          cell.normalized_value,
-          cell.value_type,
-          cell.number_format
-        ]
-      );
-      parsedCellRows.push(insertCell.rows[0]);
-    }
-
-    const parsedCellIndex = new Map(
-      parsedCellRows.map((row) => [`${row.sheet_name}::${row.cell_address}`, row])
-    );
-
-    for (const fact of parseResult.facts) {
-      const evidenceCells = fact.evidence_cells
-        .map((cell) => parsedCellIndex.get(`${cell.sheet_name}::${cell.cell_address}`))
-        .filter(Boolean)
-        .map((cell) => ({
-          id: cell.id,
-          sheet_name: cell.sheet_name,
-          cell_address: cell.cell_address
-        }));
-
-      await client.query(
-        `INSERT INTO facts_budget
-          (upload_id, unit_id, year, key, value_numeric, evidence, provenance)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-        [
-          uploadId,
-          uploadJob.unit_id,
-          uploadJob.year,
-          fact.key,
-          fact.value_numeric,
-          JSON.stringify({ cells: evidenceCells }),
-          'upload_excel'
-        ]
-      );
-    }
-
-    const draftResult = await client.query(
-      `INSERT INTO report_draft
-        (unit_id, year, template_version, status, created_by, upload_id)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       RETURNING id, status`,
-      [
-        uploadJob.unit_id,
-        uploadJob.year,
-        'shanghai_v1',
-        'DRAFT',
-        req.user.id,
-        uploadId
-      ]
-    );
-
-    const draftId = draftResult.rows[0].id;
-
-    // === Save Extracted Texts to Manual Inputs ===
-    if (parseResult.texts && parseResult.texts.length > 0) {
-      for (const textItem of parseResult.texts) {
-        const normalizedText = sanitizeManualTextByKey(textItem.key, textItem.value_text);
-        // Upsert manual inputs
-        await client.query(
-          `INSERT INTO manual_inputs (draft_id, key, value_text, updated_by)
-           VALUES ($1, $2, $3, $4)
-           ON CONFLICT (draft_id, key) 
-           DO UPDATE SET value_text = EXCLUDED.value_text, updated_at = now()`,
-          [draftId, textItem.key, normalizedText || null, req.user.id]
-        );
-      }
-    }
-
-    // === Reuse previous-year PDF text content when current year is empty ===
-    const historyTextKeys = {
-      main_functions: 'FUNCTION',
-      organizational_structure: 'STRUCTURE',
-      glossary: 'TERMINOLOGY'
-    };
-
-    const unitResult = await client.query(
-      `SELECT department_id
-       FROM org_unit
-       WHERE id = $1`,
-      [uploadJob.unit_id]
-    );
-
-    const departmentId = unitResult.rows[0]?.department_id || null;
-    const prevYear = uploadJob.year - 1;
-
-    if (departmentId && Number.isInteger(prevYear) && prevYear > 0) {
-      for (const [key, category] of Object.entries(historyTextKeys)) {
-        const historyResult = await client.query(
-          `SELECT content_text
-           FROM org_dept_text_content
-           WHERE department_id = $1
-             AND year = $2
-             AND report_type = 'BUDGET'
-             AND category = $3
-             AND unit_id = $4`,
-          [departmentId, prevYear, category, uploadJob.unit_id]
-        );
-        const historyText = historyResult.rows[0]?.content_text;
-        const normalizedHistoryText = sanitizeManualTextByKey(key, historyText);
-        if (!normalizedHistoryText) continue;
-
-        await client.query(
-          `INSERT INTO manual_inputs (draft_id, key, value_text, evidence, updated_by)
-           VALUES ($1, $2, $3, $4, $5)
-           ON CONFLICT (draft_id, key)
-           DO UPDATE SET
-             value_text = EXCLUDED.value_text,
-             evidence = EXCLUDED.evidence,
-             updated_by = EXCLUDED.updated_by,
-             updated_at = now()
-           WHERE manual_inputs.value_text IS NULL
-              OR manual_inputs.value_text = ''`,
-          [
-            draftId,
-            key,
-            normalizedHistoryText,
-            JSON.stringify({ source: 'archive_pdf', year: prevYear, category }),
-            req.user.id
-          ]
-        );
-      }
-    }
-
-    await client.query(
-      `UPDATE upload_job
-       SET status = $1,
-           caliber = $2,
-           updated_at = now()
-       WHERE id = $3`,
-      ['PARSED', resolvedCaliber, uploadId]
-    );
-
-    await client.query('COMMIT');
-
-    return res.json({
-      draft_id: draftId,
-      upload_id: uploadId,
-      extracted_keys_count: parseResult.facts.length,
-      extracted_texts_count: parseResult.texts ? parseResult.texts.length : 0,
-      caliber: resolvedCaliber,
-      status: draftResult.rows[0].status
-    });
+    if (!uuid.test(req.params.id)) throw invalid('请指定已通过核验的上传编号。', 'INVALID_UPLOAD_ID');
+    const { rows } = await db.query(`SELECT j.id AS upload_id,j.unit_id,j.budget_department_id,j.caliber,j.source_identity,d.id AS draft_id,d.status,
+      (SELECT count(*)::int FROM manual_inputs WHERE draft_id=d.id AND evidence->>'source'='upload_excel') AS extracted_texts_count,
+      (SELECT count(*)::int FROM facts_budget WHERE upload_id=j.id) AS extracted_keys_count
+      FROM upload_job j LEFT JOIN report_draft d ON d.upload_id=j.id AND d.stage='BUDGET'
+        AND d.year=j.year AND d.unit_id IS NOT DISTINCT FROM j.unit_id
+        AND d.budget_department_id IS NOT DISTINCT FROM j.budget_department_id
+      WHERE j.id=$1 AND j.stage='BUDGET'`, [req.params.id]);
+    const job = rows[0];
+    if (!job) throw new AppError({ statusCode: 404, code: 'UPLOAD_NOT_FOUND', message: '未找到已解析的预算原件，请重新上传。' });
+    const ownRollup = job.budget_department_id && job.caliber === 'department' && job.source_identity
+      && job.budget_department_id === req.scopeFilter?.budget_department_id;
+    if (!isAdminLike(req.user) && !ownRollup && !scopeAllowsUnit(req.scopeFilter, job.unit_id)) throw forbidden();
+    // Check ownership even on legacy pending uploads without a draft.
+    if (!job.draft_id) throw new AppError({ statusCode: 409, code: 'SOURCE_VERIFICATION_REQUIRED',
+      message: '该上传尚未完成九表核验，请重新导入预算主表。' });
+    return res.json(job);
   } catch (error) {
-    await client.query('ROLLBACK');
-    if (error instanceof AppError) {
-      return next(error);
-    }
     return next(error);
-  } finally {
-    client.release();
   }
 });
 
 module.exports = router;
-

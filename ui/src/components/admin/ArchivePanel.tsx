@@ -1,5 +1,6 @@
 ﻿import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Upload, FileText, Download, Database, Save, CheckCircle2, AlertCircle, Plus, Trash2 } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
 import { DataParseModal } from './DataParseModal';
 import ArchivePreviewPanel from './ArchivePreviewPanel';
 
@@ -726,6 +727,7 @@ const ArchivePanel: React.FC<ArchivePanelProps> = ({
   onYearChange,
   onFactsSaved
 }) => {
+  const navigate = useNavigate();
   const isDepartmentScope = archiveScope === 'department';
   const explicitUnitId = unitId ? String(unitId).trim() : '';
   const hasUnitContext = !isDepartmentScope && Boolean(explicitUnitId);
@@ -740,6 +742,7 @@ const ArchivePanel: React.FC<ArchivePanelProps> = ({
   const [manualYearOptions, setManualYearOptions] = useState<number[]>([]);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
+  const [creatingDraft, setCreatingDraft] = useState(false);
   const [deletingYear, setDeletingYear] = useState(false);
   const [selectedType, setSelectedType] = useState<ReportType>('BUDGET');
   const [parseModalOpen, setParseModalOpen] = useState(false);
@@ -1306,6 +1309,47 @@ const ArchivePanel: React.FC<ArchivePanelProps> = ({
     window.setTimeout(() => setGlobalMessage(null), 3500);
   };
 
+  const handleCreateDraft = async () => {
+    if (!currentReport || !hasPreviewUnitContext) return;
+
+    setCreatingDraft(true);
+    setGlobalMessage(null);
+
+    try {
+      const response = await fetch(`/api/admin/archives/reports/${encodeURIComponent(String(currentReport.id))}/create-draft`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${localStorage.getItem('auth_token')}`
+        },
+        body: JSON.stringify({
+          target_unit_id: previewUnitId
+        })
+      });
+
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.message || '创建草稿失败');
+      }
+
+      const data: { draft_id?: string } = await response.json();
+      const draftId = String(data.draft_id || '').trim();
+      if (!draftId) {
+        throw new Error('返回的草稿ID无效');
+      }
+
+      localStorage.setItem('last_draft_id', draftId);
+      navigate('/workbench');
+    } catch (error: unknown) {
+      console.error('Create draft from archive failed:', error);
+      const message = error instanceof Error ? error.message : '创建草稿失败';
+      setGlobalMessage(message);
+      window.setTimeout(() => setGlobalMessage(null), 3000);
+    } finally {
+      setCreatingDraft(false);
+    }
+  };
+
   const handleDraftChange = (category: CategoryKey, value: string) => {
     const key = buildDraftKey(selectedType, category);
     setDrafts((prev) => ({ ...prev, [key]: value }));
@@ -1514,7 +1558,7 @@ const ArchivePanel: React.FC<ArchivePanelProps> = ({
             ) : null}
             {!isDepartmentScope && !hasUnitContext && unitsError ? <span className="text-xs text-red-500">{unitsError}</span> : null}
             {!isDepartmentScope && !hasUnitContext && !unitsLoading && !hasTargetUnitContext && departmentUnits.length > 1 ? (
-              <span className="text-xs text-amber-600">请先选择入库单位，再执行“提取数据”。</span>
+              <span className="text-xs text-amber-600">请先选择入库单位，再执行“创建草稿”或“提取并预览”。</span>
             ) : null}
             <span className="text-xs text-slate-500">
               共 {archiveYearOptions.length} 个归档年份
@@ -1591,6 +1635,17 @@ const ArchivePanel: React.FC<ArchivePanelProps> = ({
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 <button
+                  className="text-sm bg-brand-600 text-white border border-brand-600 px-3 py-1.5 rounded hover:bg-brand-700 flex items-center gap-1 disabled:opacity-60 disabled:cursor-not-allowed"
+                  disabled={!hasPreviewUnitContext || creatingDraft}
+                  onClick={() => {
+                    void handleCreateDraft();
+                  }}
+                  title={!hasPreviewUnitContext ? '缺少可用入库单位，无法创建草稿' : undefined}
+                >
+                  <Database className="w-3 h-3" />
+                  {creatingDraft ? '创建中...' : '创建草稿'}
+                </button>
+                <button
                   className="text-sm bg-white text-slate-600 border px-3 py-1.5 rounded hover:bg-slate-50 flex items-center gap-1 disabled:opacity-60 disabled:cursor-not-allowed"
                   disabled={!hasPreviewUnitContext}
                   onClick={() => {
@@ -1631,7 +1686,7 @@ const ArchivePanel: React.FC<ArchivePanelProps> = ({
           />
         ) : (
           <div className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-500">
-            {isDepartmentScope ? '当前部门下暂无可用入库单位，暂时无法提取并预览。' : '请选择一个入库单位后，再执行“提取并预览”和下方复核入库。'}
+            {isDepartmentScope ? '当前部门下暂无可用入库单位，暂时无法提取并预览或创建草稿。' : '请选择一个入库单位后，再执行“创建草稿”“提取并预览”和下方复核入库。'}
           </div>
         )}
 

@@ -2,6 +2,7 @@ const request = require('supertest');
 const app = require('../src/app');
 
 describe('final stage placeholders', () => {
+  beforeAll(() => { process.env.FINAL_ENABLED = 'false'; });
   it('returns 501 for final health', async () => {
     const response = await request(app).get('/api/final/health');
 

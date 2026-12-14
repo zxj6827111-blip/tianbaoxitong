@@ -8,6 +8,10 @@ const WorkbenchPage = React.lazy(() => import('./pages/WorkbenchPage').then((mod
 const AdminPage = React.lazy(() => import('./pages/AdminPage'));
 const AdminUnitDetailPage = React.lazy(() => import('./pages/AdminUnitDetailPage'));
 const AdminDepartmentDetailPage = React.lazy(() => import('./pages/AdminDepartmentDetailPage'));
+const DashboardPage = React.lazy(() => import('./pages/DashboardPage'));
+const DashboardDepartmentPage = React.lazy(() => import('./pages/DashboardDepartmentPage'));
+const DashboardUnitPage = React.lazy(() => import('./pages/DashboardUnitPage'));
+const FinalPage = React.lazy(() => import('./pages/FinalPage'));
 const DemoPage = React.lazy(() => import('./pages/DemoPage'));
 
 const ProtectedRoute: React.FC<{ children: React.ReactNode }> = ({ children }) => {
@@ -67,6 +71,31 @@ const AppRoutes: React.FC = () => {
             </ProtectedRoute>
           }
         />
+        <Route
+          path="/dashboard"
+          element={
+            <ProtectedRoute>
+              <DashboardPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/dashboard/department/:departmentId"
+          element={
+            <ProtectedRoute>
+              <DashboardDepartmentPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route
+          path="/dashboard/unit/:unitId"
+          element={
+            <ProtectedRoute>
+              <DashboardUnitPage />
+            </ProtectedRoute>
+          }
+        />
+        <Route path="/final" element={<ProtectedRoute><FinalPage /></ProtectedRoute>} />
         <Route path="/demo/ui" element={<DemoPage />} />
         <Route path="/" element={<Navigate to={isAuthenticated ? "/workbench" : "/login"} replace />} />
       </Routes>

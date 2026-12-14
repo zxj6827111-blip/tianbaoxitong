@@ -2,7 +2,7 @@
 const XLSX = require('xlsx');
 const path = require('path');
 const { AppError } = require('../errors');
-const { BUDGET_MAPPING } = require('./budgetMapping');
+const { BUDGET_MAPPING, BUDGET_MAPPING_DEPARTMENT } = require('./budgetMapping');
 
 const normalizeCellText = (value) => {
   if (value === null || value === undefined) {
@@ -898,14 +898,30 @@ const parseLineItems = (workbook) => {
 
 // --- Main Parser Function ---
 
-const parseBudgetWorkbook = async (filePath, mapping = BUDGET_MAPPING) => {
-  const ext = path.extname(filePath || '').toLowerCase();
+const parseBudgetWorkbook = async (filePath, mapping = BUDGET_MAPPING, options = {}) => {
+  const ext = Buffer.isBuffer(filePath) ? '.xlsx' : path.extname(filePath || '').toLowerCase();
   if (ext === '.xls') {
     throw new AppError({
       statusCode: 400,
       code: 'INVALID_FILE_TYPE',
       message: 'Legacy .xls files are not supported. Please upload .xlsx files.'
     });
+  }
+  // The two built-in mappings denote complete typed budgets. Only callers
+  // supplying a custom extraction map may use the legacy free-form parser.
+  if (mapping.some(rule => rule.schema === 'shanghai-budget-nine')) {
+    const caliber = mapping[0]?.caliber;
+    const expected = caliber === 'unit' ? BUDGET_MAPPING : BUDGET_MAPPING_DEPARTMENT;
+    if (mapping.length !== expected.length || mapping.some((rule, i) =>
+      rule.caliber !== expected[i].caliber || rule.key !== expected[i].key || rule.schema !== expected[i].schema)) {
+      throw new AppError({ statusCode: 422, code: 'INVALID_MAPPING', message: '请使用完整且同口径的预算主表映射。' });
+    }
+    if (options.caliber != null && options.caliber !== caliber) {
+      throw new AppError({ statusCode: 422, code: 'CALIBER_MISMATCH', message: '导入映射与所选预算口径不符。' });
+    }
+    const { readBudgetSource } = require('./budgetSource');
+    const { identity, parsedCells, facts, texts } = readBudgetSource(filePath, { ...options, caliber });
+    return { identity, parsedCells, facts, texts };
   }
   const workbook = new ExcelJS.Workbook();
   try {
